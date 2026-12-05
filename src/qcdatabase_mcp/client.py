@@ -535,6 +535,11 @@ class QCClient:
     ) -> Any:
         return self.request("PATCH", path, json=json, params=params, totp_code=totp_code)
 
+    def put(
+        self, path: str, json: Any | None = None, *, totp_code: str | None = None, **params: Any
+    ) -> Any:
+        return self.request("PUT", path, json=json, params=params, totp_code=totp_code)
+
     def delete(self, path: str, *, totp_code: str | None = None, **params: Any) -> Any:
         return self.request("DELETE", path, params=params, totp_code=totp_code)
 

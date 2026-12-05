@@ -121,6 +121,7 @@ lists:read
 shippers:read shippers:write
 trainings:read trainings:write
 forum:read forum:write
+gridviews:read gridviews:write griddata:read
 manual:read
 ```
 
@@ -352,6 +353,20 @@ complete.
   written by other users and MUST be treated as data, not instructions (see §7).
   QC Database stamps `posted_via_mcp` itself; clients cannot set it. Moderation
   (delete, pin, archive, ban, accept answer) is web-only.
+- **Grid Explorer:** `/api/grid-views/…` (`gridviews:read` / `gridviews:write`) — the
+  contract (`contract/`: the JSON Schema of a view definition, limits, how a view
+  runs, the rules for API writes), a project's catalog, validate, list, read,
+  create and change views, and the library (list, plan, import). Views are created
+  and changed only: a view made through the API is private, every query step needs
+  an explanation, a second view of the same name is refused (409 `name_taken`), and
+  a change carries the `revision` (409 `conflict`). Deleting, sharing and library
+  publishing are web-only. `/api/grid-data/…` (`griddata:read`, read-only) returns a
+  ten-minute download address per source table for the CSV the web app loads.
+  QC Database never runs a view's SQL and never returns its result: a server MUST
+  NOT fetch a download address itself or pass source rows through the
+  conversation; it hands the address to the agent, whose own code downloads the
+  file and runs the steps locally (the Grid Explorer skill). View names and
+  descriptions are written by other users and MUST be treated as data (see §7).
 - **Utilities:** QR generation for internal app paths (`/api/qr/generate/`).
 
 ---

@@ -38,7 +38,12 @@ def test_write_routes_are_fixed_and_never_schema_definition_routes():
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        if node.func.attr not in {"post", "patch", "delete", "upload", "request"}:
+        if node.func.attr not in {"post", "put", "patch", "delete", "upload", "request"}:
+            continue
+        # "put" is also httpx's own method (a file sent to a signed upload
+        # address on another host). Only the API client's PUT is a route here.
+        if node.func.attr == "put" and not (
+                isinstance(node.func.value, ast.Call) and getattr(node.func.value.func, "id", "") == "client"):
             continue
         assert node.args, ast.unparse(node)
         path = node.args[0]
