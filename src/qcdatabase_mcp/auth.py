@@ -55,6 +55,7 @@ DEFAULT_SCOPES = (
     "shippers:read shippers:write "
     "trainings:read trainings:write "
     "forum:read forum:write "
+    "gridviews:read gridviews:write griddata:read "
     "qr:read qr:write "
     "manual:read"
 )

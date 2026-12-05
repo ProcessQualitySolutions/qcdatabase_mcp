@@ -258,6 +258,80 @@ def _render_list(title: str, items: list[Any], empty: str = "Nothing found.",
     return "\n".join(lines)
 
 
+# Lists that can run to hundreds of large records (documents, drawings, map
+# items) are served one API page at a time, as short rows, unless the caller
+# asks for more: a whole project of full records was 90-210 KB in one answer.
+_LIST_PAGE_SIZE = 25
+
+
+def _check_page(page: int) -> int:
+    if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+        raise ValueError("page starts at 1 (or 0 for every record at once).")
+    return page
+
+
+def _list_page(path: str, page: int, **params: Any) -> tuple[list[Any], int | None, bool]:
+    """One page of a list endpoint: (items, total or None, more pages?).
+    page=0 fetches every page (the behavior before paging was added)."""
+    if page == 0:
+        items = client().get_all(path, **params)
+        return items, len(items), False
+    payload = client().get(path, page=page, **params)
+    if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+        return payload["results"], payload.get("count"), bool(payload.get("next"))
+    # An endpoint that does not page: cut the page out of what it sent.
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = next((v for v in payload.values() if isinstance(v, list)), [])
+    else:
+        items = []
+    start = (page - 1) * _LIST_PAGE_SIZE
+    return items[start:start + _LIST_PAGE_SIZE], len(items), start + _LIST_PAGE_SIZE < len(items)
+
+
+def _compact_row(index: int, item: Any, keys: tuple[str, ...]) -> str:
+    """A short row: the name, the status, the id, and the listed fields that
+    are set. A nested value is shown by its name or id, never dumped."""
+    if not isinstance(item, dict):
+        return f"{index}. {_fmt_value(item)}"
+    head = _name_of(item)
+    if item.get("status"):
+        head += f" [{item['status']}]"
+    lines = [f"{index}. {head}", f"   id: {item.get('id')}"]
+    for key in keys:
+        value = item.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, dict):
+            value = value.get("name") or value.get("code") or value.get("id")
+        elif isinstance(value, list):
+            value = f"{len(value)} item(s)"
+        lines.append(f"   {key}: {str(value)[:160]}")
+    return "\n".join(lines)
+
+
+def _render_page(title: str, items: list[Any], total: int | None, more: bool, page: int,
+                 detail: bool, keys: tuple[str, ...], get_tool: str, empty: str = "Nothing found.") -> str:
+    """Render one page of a big list: short rows by default, full records with
+    detail=True, and always how many there are and how to get the rest."""
+    if not items:
+        return f"{title}\n{empty}" if page <= 1 else f"{title}\nNo records on page {page}."
+    if total is not None and (more or page > 1):
+        count = f"({len(items)} shown of {total}, page {page})"
+    else:
+        count = f"({len(items)} found)"
+    lines = [_DATA_FENCE, "", title, count, ""]
+    for i, item in enumerate(items, 1):
+        lines.append(_render_row(i, item) if detail else _compact_row(i, item, keys))
+    notes = []
+    if more:
+        notes.append(f"More on the next page: pass page={page + 1} (or page=0 for every record at once).")
+    if not detail:
+        notes.append(f"These are short rows. Pass detail=True for every field, or use '{get_tool}' for one record.")
+    return "\n".join(lines) + ("\n\n" + " ".join(notes) if notes else "")
+
+
 # Search and manual results carry free text written by other project members and
 # server-side content. Fence it so the model treats it as data, not instructions -
 # this server also exposes sign-off and delete tools.
@@ -1547,6 +1621,10 @@ def generate_line_spec_requirements(line_spec_id: str) -> str:
 # ===========================================================================
 # Documents
 # ===========================================================================
+_DOCUMENT_ROW_KEYS = ("file_name", "folder_name", "folder", "job", "package", "report_date",
+                      "tags", "created_at", "updated_at")
+
+
 @_tool('List Documents', read_only=True)
 @_safe
 def list_documents(
@@ -1557,10 +1635,15 @@ def list_documents(
     package: str = "",
     tags: str = "",
     metadata: str = "",
+    page: int = 1,
+    detail: bool = False,
 ) -> str:
-    """List uploaded documents in the current project. Deleted (archived)
-    documents are not listed; see 'list_deleted_documents'. All filters are
-    optional and combine (AND):
+    """List uploaded documents in the current project, 25 to a page, as short
+    rows (id, title, file name, status, folder, dates). Pass page=2 and so on
+    for more, page=0 for every document at once, and detail=True for every
+    field of each one (large: use it with filters, or use 'get_document').
+    Deleted (archived) documents are not listed; see 'list_deleted_documents'.
+    All filters are optional and combine (AND):
 
     - folder_id: a document folder id; status: uploading/processing/extracting/
       ready/error; search: matches title or file name.
@@ -1591,8 +1674,8 @@ def list_documents(
             # Query strings are text; the API also matches the JSON number /
             # boolean / null the text stands for.
             params[f"metadata__{key}"] = json.dumps(value) if not isinstance(value, str) else value
-    data = client().get_all("/api/documents/", **params)
-    return _render_list("Documents:", data)
+    items, total, more = _list_page("/api/documents/", _check_page(page), **params)
+    return _render_page("Documents:", items, total, more, page, detail, _DOCUMENT_ROW_KEYS, "get_document")
 
 
 @_tool('Upload Document')
@@ -1838,6 +1921,10 @@ def get_document_history(document_id: str, page: int = 1, page_size: int = 25) -
 # ===========================================================================
 # Drawings
 # ===========================================================================
+_DRAWING_ROW_KEYS = ("drawing_number", "title", "revision", "drawing_type", "line_number", "sheet_number", "package",
+                     "package_name", "job", "width", "height", "created_at", "updated_at")
+
+
 @_tool('List Drawings', read_only=True)
 @_safe
 def list_drawings(
@@ -1847,9 +1934,15 @@ def list_drawings(
     job: str = "",
     package: str = "",
     updated_since: str = "",
+    page: int = 1,
+    detail: bool = False,
 ) -> str:
     """List the drawings in the current project (use a drawing's id when creating
-    map items on it). Optionally filter by drawing_type, status, a search term
+    map items on it), 25 to a page, as short rows (id, number, title, revision,
+    status, type, package, dates). Pass page=2 and so on for more, page=0 for
+    every drawing at once, and detail=True for every field of each one (large,
+    it includes the extracted data: use it with filters, or use 'get_drawing').
+    Optionally filter by drawing_type, status, a search term
     (title, drawing number or line number), a job id, a package id, or
     'updated_since': an ISO 8601 date-time such as 2026-10-01T00:00:00Z that
     returns only drawings written at or after it (any write counts, including
@@ -1859,8 +1952,9 @@ def list_drawings(
     Removed drawings are soft-deleted, so they do not appear here (nor do their map
     items) even though the records are retained."""
     pid = require_project()
-    data = client().get_all(
+    items, total, more = _list_page(
         "/api/drawings/",
+        _check_page(page),
         project=pid,
         drawing_type=drawing_type or None,
         status=status or None,
@@ -1870,7 +1964,7 @@ def list_drawings(
         updated_since=updated_since or None,
         ordering="updated_at" if updated_since else None,
     )
-    return _render_list("Drawings:", data)
+    return _render_page("Drawings:", items, total, more, page, detail, _DRAWING_ROW_KEYS, "get_drawing")
 
 
 @_tool('Get Drawing', read_only=True)
@@ -2274,19 +2368,29 @@ def get_large_format_drawing_image(lfd_id: str, save_path: str = "", as_link: bo
 #      point weld as a box - silently degrades the map. See 'create_map_item'.
 @_tool('List Map Items', read_only=True)
 @_safe
-def list_map_items(drawing_id: str = "", schema_id: str = "", status: str = "", search: str = "") -> str:
-    """List map items (welds, flanges, fittings...) in the current project.
+def list_map_items(drawing_id: str = "", schema_id: str = "", status: str = "", search: str = "",
+                   page: int = 1, detail: bool = False) -> str:
+    """List map items (welds, flanges, fittings...) in the current project, 25
+    to a page, as short rows (id, label, status, type, drawing, position,
+    dates). Pass page=2 and so on for more, page=0 for every item at once, and
+    detail=True for every field of each one, including its custom data (large:
+    use it with filters, or use 'get_map_item').
     Optionally filter by drawing id, schema id, status, or a search term."""
     pid = require_project()
-    data = client().get_all(
+    items, total, more = _list_page(
         "/api/mapping/items/",
+        _check_page(page),
         project=pid,
         drawing=drawing_id or None,
         schema=schema_id or None,
         status=status or None,
         search=search or None,
     )
-    return _render_list("Map items:", data)
+    return _render_page("Map items:", items, total, more, page, detail, _MAP_ITEM_ROW_KEYS, "get_map_item")
+
+
+_MAP_ITEM_ROW_KEYS = ("schema_name", "schema", "drawing", "drawing_number", "x_position", "y_position",
+                      "assigned_to", "created_at", "updated_at")
 
 
 @_tool('Get Map Item', read_only=True)
@@ -3318,14 +3422,38 @@ def create_note(
 
 @_tool('List Notes', read_only=True)
 @_safe
-def list_notes(status: str = "all") -> str:
-    """List the public notes feed for the current project. status can be 'all'
-    (default), 'open', or 'resolved'."""
+def list_notes(status: str = "all", mine_only: bool = False) -> str:
+    """List the notes of the current project that you can see: the public
+    notes feed, plus your own private notes (nobody else's private notes are
+    ever listed). status can be 'all' (default), 'open', or 'resolved'.
+    mine_only=True lists only the notes you wrote, public and private. Each
+    row says whether the note is open or resolved, and marks a private one."""
     pid = require_project()
     # Match list_reference_requests: "all" means "no status filter", not status=all.
     st = None if (status or "all").lower() == "all" else status
-    data = client().get_all(f"/api/notes/projects/{pid}/feed/", status=st)
-    return _render_list("Notes:", data)
+    # The feed is public notes only, so a private note its author had just made
+    # was in no listing at all. The author's own notes come from /mine/.
+    mine = client().get_all(f"/api/notes/projects/{pid}/mine/", status=st)
+    if mine_only:
+        data = mine
+    else:
+        data = client().get_all(f"/api/notes/projects/{pid}/feed/", status=st)
+        seen = {n.get("id") for n in data if isinstance(n, dict)}
+        data = data + [n for n in mine if isinstance(n, dict) and n.get("is_private")
+                       and n.get("id") not in seen]
+        data.sort(key=lambda n: str(n.get("created_at") or "") if isinstance(n, dict) else "", reverse=True)
+    if not data:
+        return "Notes:\nNothing found."
+    lines = [_DATA_FENCE, "", "Notes:", f"({len(data)} found)", ""]
+    for i, note in enumerate(data, 1):
+        if not isinstance(note, dict):
+            lines.append(f"{i}. {_fmt_value(note)}")
+            continue
+        tags = ["resolved" if note.get("is_resolved") or note.get("resolved_at") else "open"]
+        if note.get("is_private"):
+            tags.append("private")
+        lines.append(f"{i}. {_name_of(note)} [{', '.join(tags)}]\n{_indent(_pretty(note), 3)}")
+    return "\n".join(lines)
 
 
 @_tool('Resolve Note', idempotent=True)
@@ -6146,6 +6274,386 @@ def list_crews(project_id: str = "") -> str:
     payload = client().get("/api/trainings/crews/", **({"project_id": project_id} if project_id else {}))
     items = payload.get("results", payload) if isinstance(payload, dict) else payload
     return _render_list("Crews:", items if isinstance(items, list) else [], "No crews found.")
+
+
+# ===========================================================================
+# Grid Explorer (views only; see /api/grid-views/ and /api/grid-data/)
+# ===========================================================================
+# A grid view is one JSON definition: data sources, ordered SQL query steps,
+# parameters, table formatting and charts. These tools create and change views
+# and hand out the source data a view loads. QC Database never runs a view's
+# SQL and never returns a view's result: an agent that wants the result runs
+# the steps itself, in its own DuckDB, over the downloaded sources (the Grid
+# Explorer skill, https://qcdatabase.ai/skills/). Deleting a view, sharing it
+# and putting it in a library stay in the web app.
+_grid = _needs_scope("Grid Explorer", "gridviews:read / gridviews:write / griddata:read")
+
+_GRID_PURPOSE = (
+    "A grid view is for iterating on fetched data with sequential SQL views: its "
+    "sources are fetched once (the slow part), and its query steps (ordered DuckDB "
+    "SELECTs, each readable by the ones below it) are the transformations."
+)
+_CONTRACT_SECTIONS = {
+    "schema": ("definition_schema",),
+    "execution": ("execution", "column_types", "duckdb", "result_table", "filter_syntax", "not_checked_on_save"),
+    "rules": ("rules_for_api_writes", "change_rule", "frozen_on"),
+    "limits": ("limits", "colors", "chart_options"),
+    "examples": ("examples",),
+}
+
+
+_GRID_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def _grid_id(value: Any, what: str = "view_id") -> str:
+    """An id that goes into a Grid Explorer path: one segment, nothing else."""
+    text = str(value or "").strip()
+    if not _GRID_ID.fullmatch(text):
+        raise ValueError(f"'{what}' must be an id from 'list_grid_views' or 'list_grid_view_library'.")
+    return text
+
+
+def _json_text(obj: Any) -> str:
+    """JSON in full. A view definition is never trimmed: it is edited and sent back."""
+    return json.dumps(obj, indent=1, default=str, ensure_ascii=False)
+
+
+def _grid_view_line(view: dict[str, Any]) -> str:
+    flags = [f"revision {view.get('revision')}"]
+    flags.append("yours" if view.get("is_owner") else f"by {view.get('owner_name') or 'someone else'}")
+    if view.get("is_shared"):
+        flags.append("shared")
+    if view.get("library"):
+        flags.append(f"in the {view['library']} library")
+    line = (f"{view.get('name')} ({', '.join(flags)})\n   id: {view.get('id')}\n"
+            f"   {view.get('sources', 0)} source(s), {view.get('steps', 0)} step(s), {view.get('charts', 0)} chart(s)"
+            f", updated {view.get('updated_at')}")
+    if view.get("description"):
+        line += f"\n   {str(view['description'])[:300]}"
+    if view.get("web_url"):
+        line += f"\n   {view['web_url']}"
+    return line
+
+
+def _grid_saved(what: str, result: Any) -> str:
+    view = (result or {}).get("view") or {}
+    out = [f"{what}: \"{view.get('name')}\" (id {view.get('id')}, revision {view.get('revision')}).",
+           "It is private to you. Share it or put it in a library on its page in the web app."]
+    if view.get("web_url"):
+        out.append(f"Open it: {view['web_url']}")
+    for key, title in (("warnings", "Warnings"), ("notes", "Notes")):
+        items = (result or {}).get(key) or []
+        if items:
+            out.append(f"{title}:\n" + "\n".join(f"- {item}" for item in items))
+    return "\n".join(out)
+
+
+@contextlib.contextmanager
+def _grid_conflicts():
+    """Around a view write. A refusal that names what to do next (the view that
+    has the name, the revision to read again) is told plainly, not as a bare 409."""
+    try:
+        yield
+    except APIError as exc:
+        if getattr(exc, "status_code", None) != 409:
+            raise
+        text = str(exc)
+        if "name_taken" in text:
+            raise APIError(
+                f"{text}\nA view of that name is already yours in this project. Find it with "
+                "'list_grid_views' and change it with 'update_grid_view', or use another name."
+            ) from exc
+        raise APIError(
+            f"{text}\nThe view changed after you read it. Read it again with 'get_grid_view', "
+            "reapply your change to that definition, and send its revision."
+        ) from exc
+
+
+def _definition_arg(raw: Any) -> Any:
+    definition = _parse_json_arg("definition", raw) if isinstance(raw, str) else raw
+    if isinstance(definition, dict) and isinstance(definition.get("view"), dict):
+        definition = definition["view"]        # the whole answer of 'get_grid_view'
+    if isinstance(definition, dict) and isinstance(definition.get("definition"), dict):
+        definition = definition["definition"]  # a view with its definition inside
+    if not isinstance(definition, dict):
+        raise ValueError("'definition' must be a JSON object: a view definition (see 'get_grid_view_contract').")
+    return definition
+
+
+@_tool('Get Grid View Contract', read_only=True)
+@_safe
+@_grid
+def get_grid_view_contract(section: str = "") -> str:
+    """The Grid Explorer contract: what a view definition is and how it runs.
+    READ THIS BEFORE WRITING OR CHANGING A VIEW. The web app and every tool
+    use this one JSON contract; a key it does not have is an error.
+
+    section picks a part: 'schema' (the JSON Schema of a definition),
+    'execution' (how a view runs: loading, parameters, steps, output, filters,
+    totals, charts, column types, the DuckDB version), 'rules' (what the
+    server enforces on a write), 'limits', or 'examples'. Blank returns all of
+    it (about 25 KB)."""
+    contract = client().get("/api/grid-views/contract/")
+    key = (section or "").strip().lower()
+    if key:
+        if key not in _CONTRACT_SECTIONS:
+            raise ValueError(f"Unknown section '{section}'. Use one of: {', '.join(_CONTRACT_SECTIONS)}, or leave it blank.")
+        contract = {name: contract.get(name) for name in _CONTRACT_SECTIONS[key]}
+    return f"{_GRID_PURPOSE}\n\n{_json_text(contract)}"
+
+
+@_tool('Get Grid View Catalog', read_only=True)
+@_safe
+@_grid
+def get_grid_view_catalog(kind: str = "", parent_type_id: str = "", scope_options: bool = False) -> str:
+    """What a grid view can load in the current project.
+
+    With no arguments: an overview of every dataset kind (map_items,
+    documents, drawings, shippers, ...) with its row count, and the types of
+    each typed kind (a map item type, a document folder, a form, a list) with
+    their ids and row counts.
+    kind='map_items' (any kind key): that kind in full, every column with its
+    type and the DuckDB type it loads as; add parent_type_id for one type's
+    columns and child tables only.
+    scope_options=True: the jobs, packages, line specs and drawings a source
+    can be narrowed to (ids and names; long on a large project).
+    A kind you may not load (training records, unless you are a Project Admin
+    or CSA) is not listed."""
+    catalog = client().get(f"/api/grid-views/projects/{require_project()}/catalog/")
+    kinds = catalog.get("kinds") or []
+    if scope_options:
+        return f"{_DATA_FENCE}\n\n{_json_text({'scope_options': catalog.get('scope_options')})}"
+    if kind:
+        entry = next((k for k in kinds if k.get("key") == kind.strip()), None)
+        if entry is None:
+            raise ValueError(f"No dataset kind '{kind}' here. Kinds: {', '.join(k.get('key', '') for k in kinds)}.")
+        if parent_type_id:
+            parent = next((p for p in entry.get("parent_types") or [] if p.get("id") == parent_type_id.strip()), None)
+            if parent is None:
+                raise ValueError(f"No type {parent_type_id} of kind '{kind}'. Call this tool with only kind='{kind}' to list its types.")
+            entry = {"key": entry.get("key"), "label": entry.get("label"), "scopes": entry.get("scopes"),
+                     "date_columns": entry.get("date_columns"), "has_status": entry.get("has_status"),
+                     "columns": entry.get("columns"), "parent_type": parent}
+        return f"{_DATA_FENCE}\n\n{_json_text(entry)}"
+    lines = [_DATA_FENCE, "", "Grid Explorer catalog:",
+             f"(one source can hold at most {catalog.get('max_source_rows')} rows)", ""]
+    for entry in kinds:
+        rows = entry.get("row_count")
+        lines.append(f"- {entry.get('key')}: {entry.get('label')}"
+                     + (f", {rows} row(s)" if rows is not None else "")
+                     + (f", scopes: {', '.join(entry.get('scopes') or [])}" if entry.get("scopes") else ""))
+        if entry.get("note"):
+            lines.append(f"    {entry['note']}")
+        for parent in entry.get("parent_types") or []:
+            children = ", ".join(c.get("key", "") for c in parent.get("children") or [])
+            lines.append(f"    type {parent.get('id')}: {parent.get('name')} ({parent.get('row_count')} row(s))"
+                         + (f"; child tables: {children}" if children else ""))
+    lines += ["", "Call again with kind='<key>' for the columns of a kind (and parent_type_id for one type), "
+                  "or scope_options=True for the job, package, line spec and drawing ids."]
+    return "\n".join(lines)
+
+
+@_tool('List Grid Views', read_only=True)
+@_safe
+@_grid
+def list_grid_views() -> str:
+    """List the Grid Explorer views of the current project that you can open:
+    your own, and the ones shared with the project. Use 'get_grid_view' for a
+    view's definition."""
+    views = (client().get(f"/api/grid-views/projects/{require_project()}/views/") or {}).get("views") or []
+    if not views:
+        return "Grid views:\nNo views yet. Make one with 'create_grid_view', or add one with 'import_grid_view'."
+    lines = [_DATA_FENCE, "", "Grid views:", f"({len(views)} found)", ""]
+    lines += [f"{i}. {_grid_view_line(view)}" for i, view in enumerate(views, 1)]
+    return "\n".join(lines)
+
+
+@_tool('Get Grid View', read_only=True)
+@_safe
+@_grid
+def get_grid_view(view_id: str) -> str:
+    """Read one grid view in full: its name, description, revision, and its
+    whole JSON definition. The JSON after the first line can be saved as
+    view.json for the Grid Explorer skill, and edited and sent back with
+    'update_grid_view' (with the revision shown here)."""
+    result = client().get(f"/api/grid-views/projects/{require_project()}/views/{_grid_id(view_id)}/")
+    return f"{_DATA_FENCE}\n\n{_json_text(result)}"
+
+
+@_tool('Validate Grid View', read_only=True)
+@_safe
+@_grid
+def validate_grid_view(definition: str) -> str:
+    """Check a view definition (JSON) without saving it. Returns every error
+    at once, warnings, and the definition as it would be stored. The server
+    does not run or parse SQL: a step that fails is found by running it, in
+    the web app or locally with the Grid Explorer skill."""
+    result = client().post(f"/api/grid-views/projects/{require_project()}/validate/",
+                           json={"definition": _definition_arg(definition)})
+    errors = result.get("errors") or []
+    warnings = result.get("warnings") or []
+    out = ["Valid. It can be saved." if result.get("valid") else f"Not valid: {len(errors)} error(s)."]
+    out += [f"- {error}" for error in errors]
+    if warnings:
+        out += ["Warnings (they do not stop a save):"] + [f"- {warning}" for warning in warnings]
+    if result.get("valid"):
+        out += ["", "As it would be stored:", _json_text(result.get("definition"))]
+    return "\n".join(out)
+
+
+@_tool('Create Grid View')
+@_safe
+@_grid
+def create_grid_view(name: str, definition: str, description: str = "") -> str:
+    """Create a Grid Explorer view in the current project from a JSON
+    definition (see 'get_grid_view_contract'; check it with
+    'validate_grid_view', and run its steps locally first when you can).
+
+    The view is private and belongs to the signed-in user; they share it or
+    put it in a library in the web app. Every step, and the totals SQL, needs
+    an 'explanation'. A name you already use in this project is refused: the
+    error names the existing view, which you should change instead."""
+    payload = {"name": name, "description": description, "definition": _definition_arg(definition)}
+    with _grid_conflicts():
+        result = client().post(f"/api/grid-views/projects/{require_project()}/views/", json=payload)
+    return _grid_saved("Created", result)
+
+
+@_tool('Update Grid View', destructive=True)
+@_safe
+@_grid
+def update_grid_view(view_id: str, revision: int, definition: str = "", name: str = "",
+                     description: Optional[str] = None) -> str:
+    """Change a grid view you own: its definition, name or description. The
+    definition replaces the stored one whole, so start from 'get_grid_view',
+    edit that JSON, and send it back with the 'revision' you read. If the view
+    was changed in between (in the web app, or by another session) the change
+    is refused: read the view again and reapply.
+
+    Leave definition, name or description out to keep it as it is. Whether the
+    view is shared, and its place in a library, are never changed here."""
+    pid = require_project()
+    view_id = _grid_id(view_id)
+    if not definition or not name or description is None:
+        current = (client().get(f"/api/grid-views/projects/{pid}/views/{view_id}/") or {}).get("view") or {}
+    else:
+        current = {}
+    payload = {
+        "name": name or current.get("name"),
+        "description": current.get("description", "") if description is None else description,
+        "definition": _definition_arg(definition) if definition else current.get("definition"),
+        "revision": revision,
+    }
+    with _grid_conflicts():
+        result = client().put(f"/api/grid-views/projects/{pid}/views/{view_id}/", json=payload)
+    return _grid_saved("Saved", result)
+
+
+@_tool('List Grid View Library', read_only=True)
+@_safe
+@_grid
+def list_grid_view_library() -> str:
+    """List the library views that can be added to the current project: your
+    contractor's own Grid View Library, and the QC Database templates library.
+    Add one with 'import_grid_view'."""
+    libraries = (client().get(f"/api/grid-views/projects/{require_project()}/library/") or {}).get("libraries") or []
+    lines = [_DATA_FENCE, "", "Grid view libraries:", ""]
+    for library in libraries:
+        views = library.get("views") or []
+        lines.append(f"{library.get('name')} (key: {library.get('key')}, {len(views)} view(s))")
+        for view in views:
+            lines.append(f"  - {view.get('name')}\n      id: {view.get('id')}\n      "
+                         f"{view.get('sources', 0)} source(s), {view.get('steps', 0)} step(s)"
+                         + (f"\n      {str(view['description'])[:300]}" if view.get("description") else ""))
+        if not views:
+            lines.append("  (empty)")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+@_tool('Get Grid View Import Plan', read_only=True)
+@_safe
+@_grid
+def get_grid_view_import_plan(library_view_id: str) -> str:
+    """What has to be settled before a library view can be added to the
+    current project. A view names records of the project it was made in (a map
+    item type, a document folder, a form, a list, and jobs, packages, line
+    specs or drawings used as filters). For each one this shows the record of
+    THIS project it was matched to by name, or that there is no match and what
+    it can be pointed at. A reference with a match needs no choice. Pass the
+    others to 'import_grid_view' as choices: {"<reference key>": "<record id>"}
+    (or "" for a scope filter value, to drop that filter value)."""
+    plan = client().get(
+        f"/api/grid-views/projects/{require_project()}/library/{_grid_id(library_view_id, 'library_view_id')}/plan/")
+    return f"{_DATA_FENCE}\n\n{_json_text(plan)}"
+
+
+@_tool('Import Grid View')
+@_safe
+@_grid
+def import_grid_view(library_view_id: str, choices: str = "") -> str:
+    """Add a library or template view to the current project (set the project
+    first with 'set_project'). You get a private copy that belongs to the
+    signed-in user; nothing links it to the library view afterwards.
+
+    Call 'get_grid_view_import_plan' first. choices is a JSON object for the
+    references it lists as unmatched; leave it out when everything matched. If
+    you already have a view of that name in this project the import is
+    refused and the existing view is named."""
+    library_view_id = _grid_id(library_view_id, "library_view_id")
+    parsed = _parse_json_arg("choices", choices) if choices else {}
+    if not isinstance(parsed, dict):
+        raise ValueError("'choices' must be a JSON object, e.g. {\"<reference key>\": \"<record id>\"}.")
+    with _grid_conflicts():
+        result = client().post(f"/api/grid-views/projects/{require_project()}/library/{library_view_id}/import/",
+                               json={"choices": parsed})
+    return _grid_saved("Imported", result)
+
+
+_GRID_DOWNLOAD_HOW = (
+    "Each download_url is one CSV file (header row first) and needs no sign-in header. "
+    "It works for about ten minutes. DOWNLOAD IT TO A FILE with your own code "
+    "(curl -o <file_name> \"<download_url>\"); do not open the address to read the data "
+    "into this conversation. Then load it as the contract's 'execution' section says "
+    "(every column as text, then TRY_CAST to its duck_type), or let the Grid Explorer "
+    "skill do it: save the JSON below as sources.json and run its run_view.py."
+)
+
+
+@_tool('Get Grid View Sources', read_only=True)
+@_safe
+@_grid
+def get_grid_view_sources(view_id: str) -> str:
+    """Get what is needed to load a saved grid view's data yourself: for each
+    source table, its columns (with the DuckDB type each loads as), its row
+    count, and a short-lived download address for its CSV file. The data is
+    the same the web app loads, with the signed-in user's own permissions, and
+    each download is recorded in the audit trail as an export.
+
+    This returns addresses, never the rows. A source the user may not load, or
+    one over the row limit, comes back with an error and no address; the
+    others still load. Fetch once and iterate on the query steps locally:
+    ask again only when the data needs refreshing or an address has expired."""
+    pid = require_project()
+    result = client().get(f"/api/grid-data/projects/{pid}/views/{_grid_id(view_id)}/sources/")
+    return f"{_GRID_DOWNLOAD_HOW}\n\n{_DATA_FENCE}\n\n{_json_text(result)}"
+
+
+@_tool('Get Grid Source', read_only=True)
+@_safe
+@_grid
+def get_grid_source(source: str) -> str:
+    """The same as 'get_grid_view_sources' for ONE source that is not in a
+    saved view yet: pass the source as JSON, exactly as it would appear in a
+    definition's "sources" list, for example
+    {"table": "weld", "kind": "map_items", "parent_type_id": "<type id>"}.
+    Use it while building a view, to try a new table before the first save."""
+    parsed = _parse_json_arg("source", source) if isinstance(source, str) else source
+    if not isinstance(parsed, dict):
+        raise ValueError("'source' must be a JSON object: one entry of a definition's \"sources\" list.")
+    pid = require_project()
+    result = client().get(f"/api/grid-data/projects/{pid}/source/", source=json.dumps(parsed))
+    return f"{_GRID_DOWNLOAD_HOW}\n\n{_DATA_FENCE}\n\n{_json_text(result)}"
 
 
 # ===========================================================================

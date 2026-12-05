@@ -200,7 +200,8 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
   `upload_drawing_to_package`, `upload_drawing_version`,
   `upload_large_format_drawing_version`, `attach_photo`
 - **Drawings:** `list_drawings` (filter by type, status, job, package, or
-  `updated_since` to see only drawings changed since a date-time), `get_drawing` (incl. pixel width/height — the
+  `updated_since` to see only drawings changed since a date-time; 25 short rows
+  to a page, see [Long lists](#long-lists)), `get_drawing` (incl. pixel width/height — the
   HTML5-canvas coordinate space for map items), `export_drawing`,
   `export_large_format_drawing`, `update_drawing` (identifying metadata),
   `move_drawing_to_package` (existing drawing and destination in the active
@@ -208,7 +209,8 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Fillable PDF forms:** `list_fillable_templates`, `get_fillable_template`,
   `download_fillable_template`, `submit_fillable_template`
 - **Documents:** `list_documents` (filter by folder, status, job, package,
-  tags and metadata values), `get_document_history`, `delete_document`,
+  tags and metadata values; 25 short rows to a page, see [Long lists](#long-lists)),
+  `get_document_history`, `delete_document`,
   `bulk_delete_documents`, `list_deleted_documents`, `restore_document`,
   `bulk_restore_documents` (deletes are soft: the document is archived and can be
   restored). `download_document` is the document export
@@ -223,7 +225,8 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Repairs:** `list_repair_codes`, `add_map_item_repair`
 - **Inspection forms & notes:** `list_form_submissions`, `create_form_submission`,
   `get_form_submission`, `update_form_submission`, `complete_form_submission`,
-  `create_note`, `list_notes`, `resolve_note`
+  `create_note`, `list_notes` (the public feed plus your own private notes;
+  each row says open or resolved), `resolve_note`
 - **Photos:** `list_photos`, `attach_photo`
 - **ITP & sign-offs (your call):** `list_itp_line_items`, `get_itp_line_item`,
   `create_itp_line_item`, `update_itp_line_item`, `mark_map_item_complete`,
@@ -325,7 +328,54 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
   to every company and are badged "via MCP" by QC Database, so the assistant shows
   you the text before posting. Connections approved before the Forum API existed
   must re-approve to get `forum:read`/`forum:write`. Moderation stays in the web app.
+- **Grid Explorer views:** `get_grid_view_contract`, `get_grid_view_catalog`,
+  `list_grid_views`, `get_grid_view`, `validate_grid_view`, `create_grid_view`,
+  `update_grid_view`, `list_grid_view_library`, `get_grid_view_import_plan`,
+  `import_grid_view`, `get_grid_view_sources`, `get_grid_source` - see
+  [Grid Explorer](#grid-explorer)
 - **Utilities:** `generate_qr_code`
+
+### Long lists
+
+`list_documents`, `list_drawings` and `list_map_items` answer with one page of
+25 short rows (id, name, status and a few identifying fields), and say how many
+records there are in all. A whole project of full records used to be 90 to 210 KB
+in a single answer.
+
+- `page=2`, `page=3`, ... for the next pages.
+- `page=0` for every record at once (the behavior before paging).
+- `detail=True` for every field of each record. Combine it with filters, or use
+  `get_document`, `get_drawing` or `get_map_item` for one record.
+
+### Grid Explorer
+
+A grid view is one JSON definition: project data sources, ordered SQL query
+steps (DuckDB `SELECT`s), parameters, table formatting and charts. It is for
+iterating on fetched data with sequential SQL views: sources are fetched once,
+and the steps are the transformations.
+
+- **One contract.** `get_grid_view_contract` returns the JSON Schema, the limits,
+  how a view runs and the rules. The web app and these tools read and write the
+  same JSON, so a view made here opens in the browser as written.
+- **Create and change only.** A view made here is private and belongs to the
+  signed-in user. Every query step needs an explanation, a name already in use
+  is refused in favor of changing the existing view, and a change carries the
+  revision that was read. Deleting, sharing and putting a view in a library stay
+  in the web app.
+- **Templates.** `list_grid_view_library`, `get_grid_view_import_plan` and
+  `import_grid_view` add a library or template view to the current project
+  ("add the Welder Lots template to my new project").
+- **No results over MCP.** QC Database never runs a view's SQL and never returns
+  a view's result. `get_grid_view_sources` and `get_grid_source` return a
+  ten-minute download address per source table, for the same CSV the web app
+  loads. The assistant's own code downloads the files and runs the steps in a
+  local DuckDB; this server never fetches the data and never passes rows through
+  the conversation. Each download is recorded in the audit trail as an export.
+- **The Grid Explorer skill** (on the QC Database Skills page) does the local
+  run with the page's own SQL builder: save `get_grid_view` as `view.json` and
+  `get_grid_view_sources` as `sources.json`, then run its `run_view.py`.
+- Connections approved before Grid Explorer existed must re-approve to get
+  `gridviews:read`, `gridviews:write` and `griddata:read`.
 
 ---
 

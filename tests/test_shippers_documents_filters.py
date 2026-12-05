@@ -271,14 +271,14 @@ def test_list_drawings_new_filters_pass_through(calls):
     server.list_drawings(job="j1", package="k1", updated_since="2026-10-01T00:00:00Z")
     assert calls.routes() == [("GET", "/api/drawings/")]
     assert _params(calls[0]) == [
-        ("job", "j1"), ("ordering", "updated_at"), ("package", "k1"),
+        ("job", "j1"), ("ordering", "updated_at"), ("package", "k1"), ("page", "1"),
         ("project", "p1"), ("updated_since", "2026-10-01T00:00:00Z"),
     ]
 
 
 def test_list_drawings_blank_filters_are_omitted(calls):
     server.list_drawings(drawing_type="isometric", job="", package="", updated_since="")
-    assert _params(calls[0]) == [("drawing_type", "isometric"), ("project", "p1")]
+    assert _params(calls[0]) == [("drawing_type", "isometric"), ("page", "1"), ("project", "p1")]
 
 
 def test_list_documents_new_filters_pass_through(calls):
@@ -287,7 +287,7 @@ def test_list_documents_new_filters_pass_through(calls):
         metadata='{"heat_number": "4471", "qty": 3, "ok": true}',
     )
     assert _params(calls[0]) == sorted([
-        ("project", "p1"), ("job", "j1"), ("package", "k1"),
+        ("project", "p1"), ("job", "j1"), ("package", "k1"), ("page", "1"),
         ("tag", "MTR"), ("tag", "heat-lot"),
         ("metadata__heat_number", "4471"), ("metadata__qty", "3"), ("metadata__ok", "true"),
     ])
@@ -295,7 +295,7 @@ def test_list_documents_new_filters_pass_through(calls):
 
 def test_list_documents_blank_filters_are_omitted(calls):
     server.list_documents(folder_id="f1", job="", package="", tags=" , ", metadata="")
-    assert _params(calls[0]) == [("folder", "f1"), ("project", "p1")]
+    assert _params(calls[0]) == [("folder", "f1"), ("page", "1"), ("project", "p1")]
 
 
 def test_list_documents_rejects_bad_metadata(calls):
@@ -313,7 +313,8 @@ def test_repeated_tag_filter_survives_pagination(calls):
                 "results": [{"id": "a"}]}
 
     calls.responses[("GET", "/api/documents/")] = page
-    out = server.list_documents(tags="MTR,CMTR")
+    # page=0 asks for every record, following the server's pages.
+    out = server.list_documents(tags="MTR,CMTR", page=0)
     assert "(2 found)" in out
     assert [v for k, v in calls[1].url.params.multi_items() if k == "tag"] == ["MTR", "CMTR"]
 
