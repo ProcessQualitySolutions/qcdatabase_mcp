@@ -2942,11 +2942,29 @@ _ZIPMAP_MODES = ("append", "replace")
 _ZIPMAP_TIMEOUT = 300.0
 
 
-def _render_zipmap_result(result: Any, mode: str) -> str:
+def _zipmap_extracted_data_hint(error: str) -> str:
+    """Say which keys 'extracted_data' accepts when the API refuses one of them."""
+    if "/extracted_data" not in error or "unknown field" not in error:
+        return ""
+    hint = (
+        "The keys of 'extracted_data' must be fields of this project's drawing "
+        "extraction schema - 'get_drawing_schema' lists them."
+    )
+    if re.search(r"\brevision: unknown field", error):
+        hint += (
+            " That schema names the revision 'revision_number', not 'revision': "
+            "send {\"revision_number\": \"...\"} in extracted_data. ('revision' is "
+            "the name of the zipmap header field and of the drawing's own field in "
+            "'update_drawing'.)"
+        )
+    return hint
+
+
+def _render_zipmap_result(result: Any, mode: str, notes: list[str] | None = None) -> str:
     """Render the upload response: what was created, and any relabelling."""
     if not isinstance(result, dict):
         return _pretty(result)
-    lines: list[str] = []
+    lines: list[str] = list(notes or [])
     image = result.get("image") or {}
     if image.get("width"):
         lines.append(f"Drawing image: {image.get('width')}x{image.get('height')} px")
@@ -3120,6 +3138,20 @@ def upload_zipmap(
 
     'extracted_data' optionally overrides the archive's extracted_data.json with a
     JSON object of drawing-level extraction (bill of materials, line number, ...).
+    Its keys must be fields of this project's drawing extraction schema (read
+    'get_drawing_schema'); any other key is rejected with a 422. In the standard
+    schema those include drawing_number, title, line_number, sheet_number and
+    revision_number - the revision is 'revision_number' there, NOT 'revision'.
+
+    Three names for the revision, so you do not have to guess: the zipmap header
+    (manifest.json, or the top level of a .zipmap.json) calls it 'revision', and
+    that is what sets the drawing's own Revision; 'extracted_data' calls it
+    'revision_number'; 'update_drawing' calls it 'revision'. When the header has
+    no revision, this tool copies extracted_data's revision_number into it. The
+    drawing's own line number is taken from a 'line_number' in the header, else
+    from extracted_data's line_number, and is written to the drawing right after
+    the upload (the result says whether that worked; if not, use
+    'update_drawing'). Title and drawing number come from the header only.
 
     Item coordinates travel as PIXELS of the zipmap's PNG (top-left origin, y down),
     which is exactly the space QC Database maps in, so nothing is rescaled. If this
@@ -3157,7 +3189,7 @@ def upload_zipmap(
         upload_content = _read_bytes(file_path) if is_json else b""
 
     if is_json:
-        doc, _info = zm.load_document(upload_content)
+        doc, info = zm.load_document(upload_content)
         if overrides:
             raise ValueError(
                 "'schema_ids' applies to a .zipmap archive's type names. A "
@@ -3171,20 +3203,52 @@ def upload_zipmap(
             members, from_archive = zm.read_archive(upload_content), True
         else:
             members, from_archive = _zipmap_members(file_path)
-        doc, _info = zm.build_document(
+        doc, info = zm.build_document(
             members, schema_ids=overrides, from_archive=from_archive, extracted_data=extra
         )
 
-    result = client().post(
-        f"/api/mapping/projects/{pid}/zipmaps/",
-        json={"package_id": package_id, "mode": picked, "document": doc},
-        # One request carries the image, the PDF and every item, and the server
-        # builds all of it in a single transaction - well past the default read
-        # timeout for a big map.
-        timeout=_ZIPMAP_TIMEOUT,
-        **_totp(totp_code),
-    )
-    return _render_zipmap_result(result, picked)
+    # The ingest sets the drawing's Revision from the header only and never sets
+    # its line number, so carry both over from wherever the zipmap states them.
+    identity = zm.promote_identity(doc, info.get("line_number"))
+
+    c = client()
+    try:
+        result = c.post(
+            f"/api/mapping/projects/{pid}/zipmaps/",
+            json={"package_id": package_id, "mode": picked, "document": doc},
+            # One request carries the image, the PDF and every item, and the server
+            # builds all of it in a single transaction - well past the default read
+            # timeout for a big map.
+            timeout=_ZIPMAP_TIMEOUT,
+            **_totp(totp_code),
+        )
+    except APIError as exc:
+        hint = _zipmap_extracted_data_hint(str(exc))
+        if hint:
+            raise APIError(f"{exc}\n\n{hint}") from exc
+        raise
+
+    notes: list[str] = []
+    if identity.get("revision"):
+        notes.append(
+            f"Drawing revision: set to {identity['revision']!r} from the extracted data "
+            "(the zipmap header had no 'revision')."
+        )
+    line_number = identity.get("line_number")
+    drawing_id = result.get("drawing_id") if isinstance(result, dict) else None
+    if line_number and drawing_id:
+        # The drawing already exists (the upload committed), so a failure here
+        # is reported in the result, never raised as if nothing had been created.
+        try:
+            c.patch(f"/api/drawings/{drawing_id}/", json={"line_number": line_number})
+            notes.append(f"Drawing line number: set to {line_number!r}.")
+        except (APIError, AuthError) as exc:
+            notes.append(
+                f"Drawing line number: NOT set - the drawing was created, but writing "
+                f"its line number {line_number!r} failed ({exc}). Set it with "
+                f"'update_drawing' (drawing_id={drawing_id})."
+            )
+    return _render_zipmap_result(result, picked, notes)
 
 
 # ===========================================================================
