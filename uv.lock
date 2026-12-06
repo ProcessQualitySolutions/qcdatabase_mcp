@@ -656,6 +656,7 @@ source = { virtual = "." }
 
 [package.optional-dependencies]
 dev = [
+    { name = "anyio" },
     { name = "certifi" },
     { name = "cryptography" },
     { name = "httpx" },
@@ -668,6 +669,7 @@ redis = [
     { name = "redis" },
 ]
 runtime = [
+    { name = "anyio" },
     { name = "certifi" },
     { name = "cryptography" },
     { name = "httpx" },
@@ -678,12 +680,13 @@ runtime = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", marker = "extra == 'runtime'", specifier = ">=4.14.2" },
     { name = "certifi", marker = "extra == 'runtime'", specifier = ">=2026.10.18" },
     { name = "cryptography", marker = "extra == 'runtime'", specifier = ">=50" },
     { name = "httpx", marker = "extra == 'runtime'", specifier = ">=0.27" },
     { name = "mcp", marker = "extra == 'runtime'", specifier = ">=1.30,<2" },
     { name = "pyjwt", marker = "extra == 'runtime'", specifier = ">=2.15" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3" },
     { name = "qcdatabase-mcp", extras = ["runtime"], marker = "extra == 'dev'" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=5" },
     { name = "uvicorn", marker = "extra == 'runtime'", specifier = ">=0.30" },
