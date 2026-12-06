@@ -516,3 +516,131 @@ def test_inspect_local_json_expands_home_directory(monkeypatch, tmp_path):
 
     assert "flattened .zipmap.json document" in result
     assert "schema wsc_1" in result
+
+
+# ---------------------------------------------------------------------------
+# drawing identity: the revision and line number follow the zipmap (issue #47)
+# ---------------------------------------------------------------------------
+def test_promote_identity_fills_a_missing_header_revision_from_extracted_data():
+    doc = {"extracted_data": {"revision_number": "C", "line_number": 'ZZ-3"-B'}}
+    assert zm.promote_identity(doc) == {"revision": "C", "line_number": 'ZZ-3"-B'}
+    assert doc["revision"] == "C"
+
+
+def test_promote_identity_keeps_the_header_revision_and_prefers_the_header_line():
+    doc = {"revision": "B", "extracted_data": {"revision_number": "C", "line_number": "EXTRACTED"}}
+    assert zm.promote_identity(doc, "HEADER") == {"line_number": "HEADER"}
+    assert doc["revision"] == "B"
+
+
+def test_promote_identity_ignores_values_the_drawing_record_cannot_hold():
+    doc = {"extracted_data": {"revision_number": "R" * 21, "line_number": 7}}
+    assert zm.promote_identity(doc) == {}
+    assert "revision" not in doc
+    assert zm.promote_identity({"extracted_data": None}) == {}
+
+
+def test_build_document_reports_the_manifest_line_number_without_sending_it():
+    manifest = json.loads(_members()["manifest.json"])
+    manifest["line_number"] = "DEMO-CW-001"
+    doc, info = zm.build_document(
+        _members(**{"manifest.json": json.dumps(manifest).encode()}),
+        schema_ids={"weld": "wsc_1"},
+    )
+    assert info["line_number"] == "DEMO-CW-001"
+    assert "line_number" not in doc
+
+
+class _ZipmapApi:
+    """Stands in for the QC Database API on the zipmap upload path."""
+
+    class store:
+        @staticmethod
+        def get_active_project():
+            return {"id": "proj-1"}
+
+    def __init__(self, post_error=None, patch_error=None):
+        self.posted = None
+        self.patched = []
+        self.post_error = post_error
+        self.patch_error = patch_error
+
+    def post(self, path, json=None, **kwargs):
+        if self.post_error:
+            raise self.post_error
+        self.posted = json
+        return {"drawing_id": "drawing-1", "package_id": "package-1", "mode": "append"}
+
+    def patch(self, path, json=None, **kwargs):
+        if self.patch_error:
+            raise self.patch_error
+        self.patched.append((path, json))
+        return {}
+
+
+def _upload(monkeypatch, tmp_path, api, members=None, **kwargs):
+    server = _server(monkeypatch)
+    archive = tmp_path / "demo.zipmap"
+    archive.write_bytes(_archive(members or _members()))
+    monkeypatch.setattr(server, "client", lambda: api)
+    return server.upload_zipmap.__wrapped__(
+        str(archive), "package-1", schema_ids='{"weld": "wsc_1"}', **kwargs
+    )
+
+
+def test_upload_zipmap_sets_revision_and_line_number_from_extracted_data(monkeypatch, tmp_path):
+    manifest = json.loads(_members()["manifest.json"])
+    del manifest["revision"]
+    api = _ZipmapApi()
+
+    result = _upload(
+        monkeypatch,
+        tmp_path,
+        api,
+        members=_members(**{"manifest.json": json.dumps(manifest).encode()}),
+        extracted_data=json.dumps({"line_number": 'ZZ-3"-RETEST-B', "revision_number": "C"}),
+    )
+
+    assert api.posted["document"]["revision"] == "C"
+    assert api.patched == [("/api/drawings/drawing-1/", {"line_number": 'ZZ-3"-RETEST-B'})]
+    assert "Drawing revision: set to 'C'" in result
+    assert "Drawing line number: set to" in result
+
+
+def test_upload_zipmap_leaves_the_drawing_alone_without_identity(monkeypatch, tmp_path):
+    api = _ZipmapApi()
+    result = _upload(monkeypatch, tmp_path, api)
+    assert api.posted["document"]["revision"] == "A"
+    assert api.patched == []
+    assert "Drawing line number" not in result and "Drawing revision" not in result
+
+
+def test_upload_zipmap_reports_a_failed_line_number_write_without_failing(monkeypatch, tmp_path):
+    api = _ZipmapApi(patch_error=APIError("QC Database returned an error (403)."))
+    result = _upload(
+        monkeypatch, tmp_path, api, extracted_data=json.dumps({"line_number": "L-1"})
+    )
+    assert result.startswith("Uploaded zipmap: created drawing drawing-1")
+    assert "Drawing line number: NOT set" in result
+    assert "update_drawing" in result
+
+
+def test_upload_zipmap_explains_a_rejected_revision_key(monkeypatch, tmp_path):
+    api = _ZipmapApi(
+        post_error=APIError(
+            "QC Database returned an error (422). validation_failed\n"
+            "  - /extracted_data: revision: unknown field not allowed by the schema."
+        )
+    )
+    with pytest.raises(APIError) as exc:
+        _upload(monkeypatch, tmp_path, api, extracted_data=json.dumps({"revision": "C"}))
+    text = str(exc.value)
+    assert "unknown field not allowed" in text
+    assert "revision_number" in text and "get_drawing_schema" in text
+    assert api.patched == []
+
+
+def test_upload_zipmap_description_names_the_accepted_extracted_data_keys(monkeypatch):
+    doc = _server(monkeypatch).upload_zipmap.__doc__
+    for word in ("revision_number", "line_number", "get_drawing_schema", "update_drawing"):
+        assert word in doc

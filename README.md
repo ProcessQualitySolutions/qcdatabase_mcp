@@ -450,6 +450,14 @@ exactly the space QC Database maps in — so nothing is rescaled or flipped. If 
 project uses per-schema auto-numbering, its labels win over the zipmap's item ids
 and the result reports each new item against the id it came from.
 
+The drawing's own **Revision** comes from the zipmap header's `revision`; when the
+header has none, `upload_zipmap` copies `revision_number` from the extracted data
+into it. The drawing's **line number** comes from a header `line_number`, else the
+extracted data's `line_number`, and is written to the drawing right after the
+upload. Keys in `extracted_data` must be fields of the project's drawing extraction
+schema (`get_drawing_schema`) — there the revision is `revision_number`, not
+`revision`.
+
 Re-sending a corrected map? `mode="replace"` first **soft-deletes** any live
 drawing in that package with the same drawing number (retained in the audit trail,
 gone from drawing lists, and its map items go with it) instead of leaving a

@@ -369,8 +369,71 @@ def build_document(
         "title": doc.get("title"),
         "drawing_number": doc.get("drawing_number"),
         "revision": doc.get("revision"),
+        # Not part of the interchange document (the ingest has no such field);
+        # the caller sets it on the drawing after the upload.
+        "line_number": manifest.get("line_number"),
     }
     return doc, info
+
+
+# ---------------------------------------------------------------------------
+# Drawing identity (revision and line number)
+# ---------------------------------------------------------------------------
+# The drawing record's own column widths; a longer value is left in the
+# extracted data only, where there is no such limit.
+MAX_REVISION = 20
+MAX_LINE_NUMBER = 100
+
+# The ingest reads the drawing's Revision from the document header ("revision")
+# only. A zipmap that states it in its extracted data uses one of these keys.
+_EXTRACTED_REVISION_KEYS = ("revision_number", "revision")
+
+
+def _text(value: Any, limit: int) -> str:
+    """A usable identity string: non-blank text within the column width."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    return value if value and len(value) <= limit else ""
+
+
+def promote_identity(doc: dict[str, Any], header_line_number: Any = None) -> dict[str, str]:
+    """Make the drawing record follow the identity the zipmap carries.
+
+    The ingest fills the drawing's Revision from the header's ``revision`` and
+    never fills its line number, so a zipmap whose identity lives in
+    ``extracted_data`` would leave both blank on the drawing (and so in the
+    Drawings list, search, CSV and shipper lines).
+
+    * A header without a ``revision`` gets the extracted data's (in place), so
+      it lands in the same transaction as the drawing.
+    * The line number - the header's, else the extracted data's - is returned
+      for the caller to set on the drawing once it exists.
+
+    Returns ``{"revision": ..., "line_number": ...}`` holding only what was
+    promoted / needs setting.
+    """
+    extracted = doc.get("extracted_data")
+    if not isinstance(extracted, dict):
+        extracted = {}
+    out: dict[str, str] = {}
+
+    current = doc.get("revision")
+    if current is None or (isinstance(current, str) and not current.strip()):
+        for key in _EXTRACTED_REVISION_KEYS:
+            revision = _text(extracted.get(key), MAX_REVISION)
+            if revision:
+                doc["revision"] = out["revision"] = revision
+                break
+
+    line_number = (
+        _text(header_line_number, MAX_LINE_NUMBER)
+        or _text(doc.get("line_number"), MAX_LINE_NUMBER)
+        or _text(extracted.get("line_number"), MAX_LINE_NUMBER)
+    )
+    if line_number:
+        out["line_number"] = line_number
+    return out
 
 
 def _check_items(stem: str, items: list[Any], width: int, height: int) -> list[str]:
