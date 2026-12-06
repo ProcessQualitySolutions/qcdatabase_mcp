@@ -36,6 +36,10 @@ runtime = [
     # certifi <2026.10.18 bundles emSign roots with compromised intermediate keys
     # (GHSA-6q48-6c7w-9gw2, critical); comes in through httpx.
     "certifi>=2026.10.18",
+    # anyio <4.14.2 encodes TLS host names with IDNA 2003, allowing certificate
+    # spoofing (GHSA-82r6-8w77-94w6, critical); comes in through mcp and httpx,
+    # and carries the hosted server's outbound TLS (httpx.AsyncClient).
+    "anyio>=4.14.2",
     "httpx>=0.27",
     # Used only for the optional --http (Streamable HTTP) transport; ships with mcp.
     "uvicorn>=0.30",
@@ -45,7 +49,8 @@ runtime = [
 redis = ["redis>=5"]
 # Test suite. Pulls in `runtime` (self-reference) so `pip install -e '.[dev]'`
 # also installs the core deps the tests import.
-dev = ["qcdatabase-mcp[runtime]", "pytest>=8"]
+# pytest <9.0.3 has predictable tmpdir handling (GHSA-6w46-j5rx-g56g).
+dev = ["qcdatabase-mcp[runtime]", "pytest>=9.0.3"]
 
 [tool.uv]
 # Keep an auto-run `uv sync` from installing the root project as an *editable*
