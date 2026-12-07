@@ -280,6 +280,8 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Trainings (playable trainings on redline.school):** `create_training`,
   `list_trainings`, `get_training`, `list_training_ideas`, `get_training_idea`,
   `get_training_policy` (admins), `upload_training_policy`,
+  `upload_training_thumbnail` (the picture shown for the training: PNG, JPEG or
+  WebP),
   `get_training_authoring_guide`, `get_training_template`,
   `validate_training_bundle` (free), `upload_training_version` (free; stores a
   private version only you can play), `submit_training_review` ($25 security
