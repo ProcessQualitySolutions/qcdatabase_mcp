@@ -270,6 +270,39 @@ def test_policy_remove(calls):
         server.upload_training_policy("t1", "x.pdf", remove=True)
 
 
+def test_thumbnail_upload_sends_the_file_as_multipart(calls, tmp_path):
+    png = tmp_path / "cover.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    calls.responses[("POST", "/api/trainings/t1/thumbnail/")] = (
+        201, {"training_id": "t1", "thumbnail": {"content_type": "image/jpeg", "width": 960, "height": 540}})
+    out = server.upload_training_thumbnail("t1", str(png))
+    assert len(calls) == 1 and calls[0].method == "POST"
+    assert calls[0].url.path == "/api/trainings/t1/thumbnail/"
+    assert b'name="file"; filename="cover.png"' in calls[0].content
+    assert b"Content-Type: image/png" in calls[0].content
+    assert "cover.png" in out and "960" in out
+
+
+def test_thumbnail_refusals_pass_through(calls, tmp_path):
+    svg = tmp_path / "cover.svg"
+    svg.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    calls.responses[("POST", "/api/trainings/t1/thumbnail/")] = (
+        415, {"error": "The thumbnail must be a PNG, JPEG or WebP image.", "code": "not_an_image"})
+    with pytest.raises(ToolError, match="PNG, JPEG or WebP"):
+        server.upload_training_thumbnail("t1", str(svg))
+
+
+def test_thumbnail_remove(calls):
+    calls.responses[("DELETE", "/api/trainings/t1/thumbnail/")] = (200, {"training_id": "t1", "removed": True})
+    out = server.upload_training_thumbnail("t1", remove=True)
+    assert calls[0].method == "DELETE" and "removed" in out
+    with pytest.raises(ToolError):
+        server.upload_training_thumbnail("t1", "x.png", remove=True)
+    with pytest.raises(ToolError):
+        server.upload_training_thumbnail("t1")
+    assert len(calls) == 1
+
+
 def test_validate_computes_the_manifest_locally_without_contents(calls, tmp_path):
     (tmp_path / "index.html").write_text("<!doctype html>")
     (tmp_path / "redline.json").write_text('{"spec": "0.2"}')

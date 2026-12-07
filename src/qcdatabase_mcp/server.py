@@ -5639,7 +5639,8 @@ def create_training(title: str, scope: str = "tenant", project_id: str = "", ide
     see the attached policy; leave it unset unless the user asks.
     Next: attach the policy PDF with 'upload_training_policy', read
     'get_training_authoring_guide', start from 'get_training_template', then
-    upload a free private version with 'upload_training_version'."""
+    upload a free private version with 'upload_training_version' and give the
+    training a picture with 'upload_training_thumbnail'."""
     params = _training_scope_params(scope, project_id)
     body = {k: v for k, v in {
         "title": title, "scope": params["scope"] or "tenant", "project_id": params["project_id"],
@@ -5744,6 +5745,37 @@ def upload_training_policy(training_id: str, file_path: str = "", remove: bool =
     finally:
         fh.close()
     return f"Attached '{name}'.\n\n{_pretty(result)}"
+
+
+@_tool('Upload Training Thumbnail', destructive=True)
+@_safe
+@_trainings
+def upload_training_thumbnail(training_id: str, file_path: str = "", remove: bool = False) -> str:
+    """Set or replace a Training's thumbnail: the picture shown for it on the
+    Trainings pages. Give every training you build one. Send a PNG, JPEG or WebP
+    (never SVG), 5 MB at most and at least 320 x 180. QC Database crops it to
+    16:9 around the centre and keeps its own 960 x 540 JPEG, so a 1280 x 720
+    picture with nothing important at the edges fits best. Uploading again
+    replaces it; pass remove=True (and no file) to take it off. Allowed for the
+    owner, the project's admins and CSAs. The thumbnail is separate from the
+    bundle: it needs no review and costs nothing.
+
+    On the hosted server, 'file_path' is the handle from 'begin_upload'."""
+    if remove:
+        if file_path:
+            raise ValueError("Pass either file_path or remove=True, not both.")
+        return _pretty(client().delete(f"/api/trainings/{training_id}/thumbnail/"))
+    if not file_path:
+        raise ValueError("file_path is required (or remove=True).")
+    name, fh, ctype = _open_file(file_path)
+    try:
+        result = client().upload(
+            f"/api/trainings/{training_id}/thumbnail/",
+            files=[("file", (name, fh, ctype))],
+        )
+    finally:
+        fh.close()
+    return f"Thumbnail set from '{name}'.\n\n{_pretty(result)}"
 
 
 @_tool('Get Training Authoring Guide', read_only=True)
