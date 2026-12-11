@@ -5474,9 +5474,18 @@ def _needs_scope(feature: str, scopes: str):
             try:
                 return fn(*args, **kwargs)
             except APIError as exc:
-                if getattr(exc, "status_code", None) == 403 and _SCOPE_MISSING_MSG in str(exc):
+                if getattr(exc, "status_code", None) == 403 and (
+                        getattr(exc, "missing_scope", None) is not None or _SCOPE_MISSING_MSG in str(exc)):
                     how = ("Reconnect the QC Database connector in your AI app and approve the new access."
                            if hosted.hosted_enabled() else "Run 'logout' and then 'login' to approve the new access.")
+                    missing = getattr(exc, "missing_scope", None)
+                    if missing:
+                        # QC Database named the scope: pass it on, not the whole list.
+                        raise APIError(
+                            f"This connection lacks the '{missing}' access (OAuth scope) this {feature} "
+                            f"tool needs. It was approved before {feature} existed, or without that "
+                            f"access ({feature} uses {scopes}). {how} Retrying as-is will not work."
+                        ) from exc
                     raise APIError(
                         f"This connection was approved before {feature} existed, so it lacks the "
                         f"{scopes} access. {how}"
@@ -6488,7 +6497,10 @@ def get_grid_view_contract(section: str = "") -> str:
     'execution' (how a view runs: loading, parameters, steps, output, filters,
     totals, charts, column types, the DuckDB version), 'rules' (what the
     server enforces on a write), 'limits', or 'examples'. Blank returns all of
-    it (about 25 KB)."""
+    it (about 25 KB). The API call itself takes no parameters and always
+    returns the whole contract; 'section' is applied here, to what came back.
+
+    Needs the gridviews:read scope."""
     contract = client().get("/api/grid-views/contract/")
     key = (section or "").strip().lower()
     if key:
@@ -6514,7 +6526,11 @@ def get_grid_view_catalog(kind: str = "", parent_type_id: str = "", scope_option
     scope_options=True: the jobs, packages, line specs and drawings a source
     can be narrowed to (ids and names; long on a large project).
     A kind you may not load (training records, unless you are a Project Admin
-    or CSA) is not listed."""
+    or CSA) is not listed.
+
+    The API call takes only the project and always returns the whole catalog;
+    kind, parent_type_id and scope_options are applied here, to what came
+    back, to keep the answer short. Needs the gridviews:read scope."""
     catalog = client().get(f"/api/grid-views/projects/{require_project()}/catalog/")
     kinds = catalog.get("kinds") or []
     if scope_options:
@@ -6555,7 +6571,7 @@ def get_grid_view_catalog(kind: str = "", parent_type_id: str = "", scope_option
 def list_grid_views() -> str:
     """List the Grid Explorer views of the current project that you can open:
     your own, and the ones shared with the project. Use 'get_grid_view' for a
-    view's definition."""
+    view's definition. Needs the gridviews:read scope."""
     views = (client().get(f"/api/grid-views/projects/{require_project()}/views/") or {}).get("views") or []
     if not views:
         return "Grid views:\nNo views yet. Make one with 'create_grid_view', or add one with 'import_grid_view'."
@@ -6571,7 +6587,8 @@ def get_grid_view(view_id: str) -> str:
     """Read one grid view in full: its name, description, revision, and its
     whole JSON definition. The JSON after the first line can be saved as
     view.json for the Grid Explorer skill, and edited and sent back with
-    'update_grid_view' (with the revision shown here)."""
+    'update_grid_view' (with the revision shown here). Needs the
+    gridviews:read scope."""
     result = client().get(f"/api/grid-views/projects/{require_project()}/views/{_grid_id(view_id)}/")
     return f"{_DATA_FENCE}\n\n{_json_text(result)}"
 
@@ -6583,7 +6600,10 @@ def validate_grid_view(definition: str) -> str:
     """Check a view definition (JSON) without saving it. Returns every error
     at once, warnings, and the definition as it would be stored. The server
     does not run or parse SQL: a step that fails is found by running it, in
-    the web app or locally with the Grid Explorer skill."""
+    the web app or locally with the Grid Explorer skill.
+
+    Nothing is stored, so this needs only the gridviews:read scope, not
+    gridviews:write."""
     result = client().post(f"/api/grid-views/projects/{require_project()}/validate/",
                            json={"definition": _definition_arg(definition)})
     errors = result.get("errors") or []
@@ -6608,7 +6628,9 @@ def create_grid_view(name: str, definition: str, description: str = "") -> str:
     The view is private and belongs to the signed-in user; they share it or
     put it in a library in the web app. Every step, and the totals SQL, needs
     an 'explanation'. A name you already use in this project is refused: the
-    error names the existing view, which you should change instead."""
+    error names the existing view, which you should change instead.
+
+    Needs the gridviews:write scope."""
     payload = {"name": name, "description": description, "definition": _definition_arg(definition)}
     with _grid_conflicts():
         result = client().post(f"/api/grid-views/projects/{require_project()}/views/", json=payload)
@@ -6626,8 +6648,15 @@ def update_grid_view(view_id: str, revision: int, definition: str = "", name: st
     was changed in between (in the web app, or by another session) the change
     is refused: read the view again and reapply.
 
-    Leave definition, name or description out to keep it as it is. Whether the
-    view is shared, and its place in a library, are never changed here."""
+    Leave definition, name or description out to keep it as it is. The API's
+    PUT is a whole replacement that requires name, definition and revision
+    (and clears a description that is left out), so when you leave one out
+    this tool first reads the stored view and sends its value back unchanged.
+    Whether the view is shared, and its place in a library, are never changed
+    here.
+
+    Needs the gridviews:write scope (and gridviews:read when something is
+    left out)."""
     pid = require_project()
     view_id = _grid_id(view_id)
     if not definition or not name or description is None:
@@ -6651,7 +6680,7 @@ def update_grid_view(view_id: str, revision: int, definition: str = "", name: st
 def list_grid_view_library() -> str:
     """List the library views that can be added to the current project: your
     contractor's own Grid View Library, and the QC Database templates library.
-    Add one with 'import_grid_view'."""
+    Add one with 'import_grid_view'. Needs the gridviews:read scope."""
     libraries = (client().get(f"/api/grid-views/projects/{require_project()}/library/") or {}).get("libraries") or []
     lines = [_DATA_FENCE, "", "Grid view libraries:", ""]
     for library in libraries:
@@ -6678,7 +6707,8 @@ def get_grid_view_import_plan(library_view_id: str) -> str:
     THIS project it was matched to by name, or that there is no match and what
     it can be pointed at. A reference with a match needs no choice. Pass the
     others to 'import_grid_view' as choices: {"<reference key>": "<record id>"}
-    (or "" for a scope filter value, to drop that filter value)."""
+    (or "" for a scope filter value, to drop that filter value). Needs the
+    gridviews:read scope."""
     plan = client().get(
         f"/api/grid-views/projects/{require_project()}/library/{_grid_id(library_view_id, 'library_view_id')}/plan/")
     return f"{_DATA_FENCE}\n\n{_json_text(plan)}"
@@ -6695,7 +6725,9 @@ def import_grid_view(library_view_id: str, choices: str = "") -> str:
     Call 'get_grid_view_import_plan' first. choices is a JSON object for the
     references it lists as unmatched; leave it out when everything matched. If
     you already have a view of that name in this project the import is
-    refused and the existing view is named."""
+    refused and the existing view is named.
+
+    Needs the gridviews:write scope."""
     library_view_id = _grid_id(library_view_id, "library_view_id")
     parsed = _parse_json_arg("choices", choices) if choices else {}
     if not isinstance(parsed, dict):
@@ -6729,7 +6761,9 @@ def get_grid_view_sources(view_id: str) -> str:
     This returns addresses, never the rows. A source the user may not load, or
     one over the row limit, comes back with an error and no address; the
     others still load. Fetch once and iterate on the query steps locally:
-    ask again only when the data needs refreshing or an address has expired."""
+    ask again only when the data needs refreshing or an address has expired.
+
+    Needs the griddata:read scope (gridviews:read does not cover it)."""
     pid = require_project()
     result = client().get(f"/api/grid-data/projects/{pid}/views/{_grid_id(view_id)}/sources/")
     return f"{_GRID_DOWNLOAD_HOW}\n\n{_DATA_FENCE}\n\n{_json_text(result)}"
@@ -6743,7 +6777,8 @@ def get_grid_source(source: str) -> str:
     saved view yet: pass the source as JSON, exactly as it would appear in a
     definition's "sources" list, for example
     {"table": "weld", "kind": "map_items", "parent_type_id": "<type id>"}.
-    Use it while building a view, to try a new table before the first save."""
+    Use it while building a view, to try a new table before the first save.
+    Needs the griddata:read scope."""
     parsed = _parse_json_arg("source", source) if isinstance(source, str) else source
     if not isinstance(parsed, dict):
         raise ValueError("'source' must be a JSON object: one entry of a definition's \"sources\" list.")
