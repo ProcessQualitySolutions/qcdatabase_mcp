@@ -903,9 +903,11 @@ def _safe(fn):
 @_tool('Log In')
 @_safe
 def login() -> str:
-    """Sign in to QC Database. Opens your web browser so you can log in and pick
-    which organization (company workspace) to connect. Do this once; the
-    connection is then remembered. You choose the project separately with
+    """Sign in to QC Database. On the local (stdio) server this opens your web
+    browser so you can log in and pick which organization (company workspace)
+    to connect; do it once and the connection is remembered. On the hosted
+    server you are already signed in through your MCP client, so this changes
+    nothing and only says so. You choose the project separately with
     'set_project'."""
     if hosted.hosted_enabled():
         # Reaching this tool already requires a validated bearer token.
@@ -929,7 +931,9 @@ def login() -> str:
 @_tool('Log Out', idempotent=True)
 @_safe
 def logout() -> str:
-    """Sign out and forget the saved login on this computer."""
+    """Sign out and forget the saved login on this computer (local stdio
+    server). On the hosted server this changes nothing: it only explains that
+    you sign out by disconnecting QC Database in your MCP client."""
     if hosted.hosted_enabled():
         return (
             "On this hosted server, signing out is handled by your MCP client - "
@@ -976,8 +980,10 @@ def whoami() -> str:
 @_tool('List Tenants', read_only=True)
 @_safe
 def list_tenants() -> str:
-    """List the organizations (tenants) your account belongs to. Your login is
-    pinned to one of them, chosen at sign-in."""
+    """Show the organization (tenant) this login is pinned to: its id, name,
+    slug and website. A login is pinned to one organization, chosen at sign-in,
+    so this returns only that one even when your account belongs to several;
+    sign in again to work in another."""
     data = client().get_all("/api/tenants/")
     return _render_list("Organizations you can access:", data)
 
@@ -985,8 +991,11 @@ def list_tenants() -> str:
 @_tool('List Projects', read_only=True)
 @_safe
 def list_projects(search: str = "") -> str:
-    """List the projects in your connected organization. Optionally filter by a
-    search term (name, code, client, etc.)."""
+    """List the projects you can open in your connected organization: the ones
+    you are a member of (all of them for a workspace admin). Optionally filter
+    by a search term matched against the project name, code and client name.
+    Archived projects are not listed, and neither is a project that requires
+    2FA while your account has no authenticator set up."""
     data = client().get_all("/api/projects/", search=search or None)
     return _render_list("Projects:", data, empty="No projects found.")
 
@@ -997,7 +1006,8 @@ def set_project(project_id: str = "", name_or_code: str = "") -> str:
     """Choose the project to work in for the rest of this session. Almost every
     other tool uses it, so set it before doing anything else. Give either the
     exact project_id, or a name_or_code to search for (it must match exactly one
-    project)."""
+    project; if several match, they are listed and nothing is set). An archived
+    project is not found by name_or_code: give its project_id."""
     c = client()
     if not project_id and not name_or_code:
         return "Give a project_id, or a name_or_code to search for. Use 'list_projects' to browse."
@@ -1061,8 +1071,10 @@ def update_project(
     fields you supply are changed; blank arguments are left alone. status is
     planning/active/on_hold/completed/archived; dates are YYYY-MM-DD. To empty a
     field, name it in 'clear' (comma separated): description, client_name,
-    location, start_date, end_date. Project settings and permissions stay in the
-    web app's Project Admin. Usually needs project admin rights."""
+    location, start_date, end_date. Setting status to archived archives the
+    project: it drops out of 'list_projects' but stays readable by id. Project
+    settings and permissions stay in the web app's Project Admin. Needs project
+    admin rights (a Project Admin of the project, or a workspace admin)."""
     c = client()
     pid = project_id or require_project()
     payload = _update_payload(
@@ -1084,8 +1096,9 @@ def update_project(
 @_tool('List Project Members', read_only=True)
 @_safe
 def list_project_members() -> str:
-    """List the active members of the current project (use their ids when
-    assigning notes or reference requests)."""
+    """List the active members of the current project: each one's user id,
+    name, email and project role. Use the ids as assignee values (jobs,
+    packages, notes, reference requests)."""
     pid = require_project()
     data = client().get_all(f"/api/projects/{pid}/users/")
     return _render_list("Project members:", data)
@@ -1122,8 +1135,10 @@ def list_list_items(list_id: str) -> str:
 def create_list_item(list_id: str, name: str, status: str = "", data: str = "") -> str:
     """Add an entry to a controlled-vocabulary list (e.g. a new welder or material).
     'name' is required and must not contain a pipe (|). Optionally set a status
-    (active/inactive/compliant/non-compliant) and 'data', a JSON object of the
-    list's field values."""
+    (active/inactive/compliant/non-compliant; default active) and 'data', a JSON
+    object of the list's field values (see the field schema in
+    'list_list_items'; it is stored as given, not checked against that schema).
+    Raises a 'list item created' notification in the project."""
     pid = require_project()
     payload: dict[str, Any] = {"name": name}
     if status:
@@ -1139,7 +1154,9 @@ def create_list_item(list_id: str, name: str, status: str = "", data: str = "") 
 def update_list_item(item_id: str, name: str = "", status: str = "", data: str = "") -> str:
     """Update a controlled-vocabulary list entry. Supply any of name, status, and
     'data' (a JSON object merged into the item's existing data - supplied keys
-    overwrite, untouched keys are kept). A supplied name must not contain a pipe (|)."""
+    overwrite, untouched keys are kept, and a key cannot be removed). status is
+    active/inactive/compliant/non-compliant. A supplied name must not contain a
+    pipe (|)."""
     pid = require_project()
     payload: dict[str, Any] = {}
     if name:
@@ -1162,7 +1179,8 @@ def delete_list_item(item_id: str) -> str:
     This is a SOFT delete: the entry stops appearing in list reads, but the record
     itself is kept (stamped with who removed it and when), so anything that already
     cites it stays traceable. Nothing is erased from the database - but the pill for
-    this value can no longer be picked, so confirm with the user first."""
+    this value can no longer be picked, and no tool or API call restores it, so
+    confirm with the user first."""
     pid = require_project()
     client().delete(f"/api/lists/projects/{pid}/items/{item_id}/delete/")
     return (
@@ -1223,7 +1241,9 @@ def get_map_item_schema(schema_id: str) -> str:
     with its type and options. Use it after 'list_map_item_schemas' when you need
     more than the field names: which values a field accepts, which fields are
     required, and which are backed by a controlled list (write those with the list
-    item's 'pseudo_code' pill from 'list_list_items', not free text).
+    item's 'pseudo_code' pill from 'list_list_items', not free text). The record
+    also gives the shape in effect for this project ('effective_shape': flag or
+    rectangle), the project's numbering settings and its list columns.
 
     Read this before mapping a source system's fields onto QC Database - a PCF or
     .weldb export, or the item types inside a .zipmap - so each source value lands
@@ -1237,7 +1257,10 @@ def get_map_item_schema(schema_id: str) -> str:
 def list_document_folders() -> str:
     """List the document folders (document types) and their extraction schemas -
     e.g. an 'MTR' folder that extracts heat number and material grade. Use a
-    folder id when uploading a document so it is filed and extracted correctly."""
+    folder id when uploading a document so it is filed and extracted correctly.
+    Folders belong to the organization, so every project shows the same ones,
+    inactive folders included ('is_active' false): an upload naming an inactive
+    folder is left unfiled."""
     pid = require_project()
     data = client().get_all(f"/api/projects/{pid}/schemas/documents/")
     # The schemas are the field definitions a caller builds payloads from, so
@@ -1297,8 +1320,9 @@ def get_large_format_drawing_schema() -> str:
 @_safe
 def list_jobs(status: str = "", search: str = "") -> str:
     """List the jobs (work orders) in the current project. Optionally filter by
-    status (draft/active/in_progress/review/completed/cancelled) or a search term.
-    Jobs group the test packages that make up the project's scope."""
+    status (draft/active/in_progress/review/completed/cancelled) or a search term
+    (matched against name, code, PO number and WO number). Archived jobs are not
+    listed. Jobs group the test packages that make up the project's scope."""
     pid = require_project()
     data = client().get_all(
         "/api/jobs/", project=pid, status=status or None, search=search or None
@@ -1321,10 +1345,12 @@ def create_job(
     due_date: str = "",
 ) -> str:
     """Create a job (work order) in the current project. 'name' and 'code' are
-    required. Optionally set a description, status
-    (draft/active/in_progress/review/completed/cancelled), an assignee user id,
-    po_number, wo_number, priority (low/medium/high), and start_date / due_date
-    (YYYY-MM-DD)."""
+    required; the code must be unique in the project (an archived job keeps
+    its code). Optionally set a description, status
+    (draft/active/in_progress/review/completed/cancelled; default draft),
+    assigned_to (the user id of a project member, from 'list_project_members'),
+    po_number, wo_number, priority (low/medium/high; default medium), and
+    start_date / due_date (YYYY-MM-DD). Needs project admin rights."""
     pid = require_project()
     payload: dict[str, Any] = {"project": pid, "name": name, "code": code}
     payload.update(_update_payload(
@@ -1360,7 +1386,8 @@ def update_job(
     'metadata' is a JSON object merged into the job's existing metadata
     (supplied keys overwrite, a key set to null is removed, others are kept).
     To empty a field, name it in 'clear' (comma separated): description,
-    po_number, wo_number, start_date, due_date, assigned_to."""
+    po_number, wo_number, start_date, due_date, assigned_to. assigned_to is the
+    user id of a project member. Needs project admin rights."""
     path = f"/api/jobs/{job_id}/"
     payload = _update_payload(
         {"name": name, "code": code, "description": description, "status": status,
@@ -1386,7 +1413,10 @@ def update_job(
 def list_packages(job: str = "", status: str = "", package_type: str = "", search: str = "") -> str:
     """List the test packages in the current project. Optionally filter by job id,
     status (draft/open/in_progress/testing/completed/rejected), package_type
-    (hydro_test/pneumatic_test/weld_map/nde/turnover/custom), or a search term."""
+    (a type code: by default hydro_test/pneumatic_test/weld_map/nde/pwht/
+    insulation/painting/turnover/custom, but an organization can define its own
+    codes instead - read them off existing packages), or a search term (matched
+    against name and code). Archived packages are not listed."""
     pid = require_project()
     data = client().get_all(
         "/api/packages/",
@@ -1448,12 +1478,19 @@ def create_package(
     pcf_north_axis: str = "",
 ) -> str:
     """Create a test package under a job in the current project. 'job', 'name' and
-    'code' are required. Optionally set package_type (hydro_test/pneumatic_test/
-    weld_map/nde/turnover/custom), a description, test parameters (test_pressure,
-    test_medium), a governing line_spec id, an assignee user id, status
-    (draft/open/in_progress/testing/completed/rejected), metadata (a JSON object),
-    and the PCF isometric north settings: pcf_north_indicator_on and
-    pcf_north_axis (Y/X/Y-decreasing/X-decreasing).
+    'code' are required ('job' is a job id of this project). Optionally set
+    package_type (default custom), a description, test parameters
+    (test_pressure, test_medium), a governing line_spec id, assigned_to (the
+    user id of a project member; they are notified), status
+    (draft/open/in_progress/testing/completed/rejected; default draft), metadata
+    (a JSON object), and the PCF isometric north settings:
+    pcf_north_indicator_on and pcf_north_axis (Y/X/Y-decreasing/X-decreasing).
+
+    'package_type' is a type code. The built-in codes are hydro_test/
+    pneumatic_test/weld_map/nde/pwht/insulation/painting/turnover/custom, but an
+    organization can replace them with its own; the API stores whatever code
+    you send without checking it, so copy the code from an existing package
+    ('list_packages') rather than inventing one.
 
     'test_pressure' is a bare NUMBER with no units (e.g. 150 or 150.5; at most
     8 digits and 2 decimals). The API stores only the number and records no
@@ -1494,8 +1531,12 @@ def update_package(
 ) -> str:
     """Update a test package. Only the fields you supply are changed; blank
     arguments are left alone. status is draft/open/in_progress/testing/
-    completed/rejected; package_type is hydro_test/pneumatic_test/weld_map/nde/
-    turnover/custom; pcf_north_axis is Y/X/Y-decreasing/X-decreasing.
+    completed/rejected; package_type is a type code (built in: hydro_test/
+    pneumatic_test/weld_map/nde/pwht/insulation/painting/turnover/custom, or
+    the organization's own codes - it is stored unchecked, so copy one from an
+    existing package); pcf_north_axis is Y/X/Y-decreasing/X-decreasing.
+    assigned_to is the user id of a project member. Changing the status or the
+    assignee sends a notification.
     'metadata' is a JSON object merged into the package's existing metadata
     (supplied keys overwrite, a key set to null is removed, others are kept).
     To empty a field, name it in 'clear' (comma separated): description,
@@ -1532,7 +1573,10 @@ def update_package(
 @_safe
 def list_line_specs(status: str = "", search: str = "") -> str:
     """List the line specifications (per-line requirement sets) in the current
-    project. Optionally filter by status (active/archived) or a search term."""
+    project. Optionally filter by status (active/archived) or a search term
+    (matched against the name). Each row has the id, name, status and the counts
+    of attached documents and of packages using it; the requirements text and
+    the attached document ids are NOT included, and no tool reads them."""
     pid = require_project()
     data = client().get_all(
         "/api/line-specs/", project=pid, status=status or None, search=search or None
@@ -1544,7 +1588,8 @@ def list_line_specs(status: str = "", search: str = "") -> str:
 @_safe
 def create_line_spec(name: str, requirements: str = "", status: str = "") -> str:
     """Create a line specification in the current project. 'name' is required;
-    optionally provide the requirements text and a status (active/archived)."""
+    optionally provide the requirements text and a status (active/archived;
+    default active). Needs project admin rights."""
     pid = require_project()
     payload: dict[str, Any] = {"project": pid, "name": name}
     if requirements:
@@ -1578,9 +1623,10 @@ def update_line_spec(line_spec_id: str, name: str = "", requirements: str = "",
 def attach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
     """Attach documents (spec books, standards, procedures) to a line
     specification. 'document_ids' is comma separated or a JSON array of
-    document ids in the line spec's project; ids from other projects are
-    ignored and already attached ones are left as they are. Needs project
-    admin rights."""
+    document ids in the line spec's project (at most 200 per call); ids from
+    other projects are ignored and already attached ones are left as they are.
+    The count reported is the documents of this project among the ids, already
+    attached ones included. Needs project admin rights."""
     ids = _document_ids_arg(document_ids)
     result = client().post(f"/api/line-specs/{line_spec_id}/attach-documents/",
                            json={"document_ids": ids})
@@ -1592,8 +1638,9 @@ def attach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
 @_safe
 def detach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
     """Detach documents from a line specification (the documents themselves
-    are not touched). 'document_ids' is comma separated or a JSON array; ids
-    that are not attached are ignored. Needs project admin rights."""
+    are not touched). 'document_ids' is comma separated or a JSON array (at
+    most 200 per call); ids that are not attached are ignored. Needs project
+    admin rights."""
     ids = _document_ids_arg(document_ids)
     result = client().post(f"/api/line-specs/{line_spec_id}/detach-documents/",
                            json={"document_ids": ids})
@@ -1608,9 +1655,10 @@ def generate_line_spec_requirements(line_spec_id: str) -> str:
     extracted data of its attached documents: a numbered plain-text list
     (testing, acceptance criteria, materials, compliance). The draft is NOT
     saved: show it to the user, and save the version they approve with
-    'update_line_spec' (requirements=...). Fails when no attached document has
-    extracted data, or when AI is off for the workspace. Needs project admin
-    rights."""
+    'update_line_spec' (requirements=...). Each call runs a cloud AI model and
+    is recorded as AI usage for the organization. Fails when no attached
+    document has extracted data, or when AI is off for the organization. Needs
+    project admin rights."""
     result = client().post(f"/api/line-specs/{line_spec_id}/generate-requirements/")
     text = result.get("requirements") if isinstance(result, dict) else None
     if not text:
@@ -1684,9 +1732,19 @@ def upload_document(
     file_path: str, folder_id: str = "", do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
     """Upload a record (MTR, NDE report, certificate, procedure, etc.) to the
-    current project. Optionally file it under a document folder id (recommended,
-    so the right extraction schema runs). Set do_not_extract=True if you will
-    supply the extracted data yourself with 'set_document_extracted_data'.
+    current project. The file must be a PDF, JPEG, PNG, WebP, DOCX, XLSX, CSV or
+    text file of at most 100 MB (checked from its bytes, not its extension);
+    anything else is refused. Optionally file it under a document folder id
+    from 'list_document_folders' (recommended: server-side AI extraction only
+    runs for a document filed in a folder that has an extraction schema; an
+    unknown or inactive folder id is ignored and the document is left
+    unfiled). Extraction starts in the background, so the document reads
+    'processing' until it is 'ready'. Set do_not_extract=True to skip it if you
+    will supply the extracted data yourself with 'set_document_extracted_data'.
+
+    'file_path' is the file's path on your computer (local stdio server). On
+    the hosted server call 'begin_upload' first, send the bytes with
+    'put_upload', and pass the returned handle as file_path.
 
     Before calling this, check whether it is a new revision of a document
     already in the project - use 'list_documents' or 'semantic_search'
@@ -1695,8 +1753,10 @@ def upload_document(
     (which archives the old file and its extracted data) rather than creating a
     duplicate document.
 
-    Uploading a file with the same name as an existing document in the folder
-    becomes a new version of it.
+    Uploading a file with the same name as an existing document in the same
+    folder (or both unfiled) becomes a new version of that document, provided
+    you may edit documents in that folder; otherwise it is added as a separate
+    document.
 
     Replacing the file of a record whose extracted data a person has audited
     overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
@@ -1717,13 +1777,24 @@ def upload_document(
         )
     finally:
         fh.close()
+    # The API answers 201 with an empty 'documents' list when it skipped the
+    # file (wrong type, or over the size limit): that is not an upload.
+    if isinstance(result, dict) and result.get("documents") == []:
+        raise ValueError(
+            f"'{name}' was NOT uploaded: QC Database rejected the file. A document "
+            "must be a PDF, JPEG, PNG, WebP, DOCX, XLSX, CSV or text file of at "
+            "most 100 MB (the type is read from the file's bytes, not its name)."
+        )
     return f"Uploaded '{name}'.\n\n{_pretty(result)}"
 
 
 @_tool('Get Document', read_only=True)
 @_safe
 def get_document(document_id: str) -> str:
-    """Get one document's details, including its AI-extracted structured data."""
+    """Get one document's full record: title, status, folder, file name, size,
+    type and checksum, job / package links, report date, tags, metadata, and
+    its extracted data (AI-extracted or submitted). A deleted (archived)
+    document is not found here until it is restored."""
     return _pretty(client().get(f"/api/documents/{document_id}/"))
 
 
@@ -1732,10 +1803,18 @@ def get_document(document_id: str) -> str:
 def set_document_extracted_data(
     document_id: str, extracted_data: str, totp_code: str | None = None
 ) -> str:
-    """Write structured fields back onto a document (used after you run your own
-    'bring your own AI' extraction). 'extracted_data' is a JSON object string
-    matching the folder's schema - call 'list_document_folders' to see each
-    folder's extraction schema (the field names to use as keys here).
+    """Replace a document's extracted data (used after you run your own 'bring
+    your own AI' extraction, or to correct it). 'extracted_data' is a JSON
+    object string matching the folder's schema - call 'list_document_folders'
+    to see each folder's extraction schema (the field names to use as keys
+    here). It REPLACES the whole stored object, it is not merged: send every
+    field you want kept (read the current data with 'get_document'). Unknown
+    fields and wrong types are rejected; missing or blank values are allowed
+    unless the field is required.
+
+    Side effects: the change is recorded in the document's history, the
+    project's lists are auto-populated from the new data (e.g. heat numbers,
+    welders) as after an AI extraction, and a notification is raised.
 
     Saving over data that a person has audited clears that human-audit sign-off.
     If the project requires 2FA for this sign-off, pass the user's current
@@ -1753,9 +1832,18 @@ def upload_document_version(
     document_id: str, file_path: str, do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
     """Upload a new revision of an existing document. The current file and its
-    extracted data are archived as a prior version and the new file is swapped in.
-    Set do_not_extract=True to skip server-side extraction and supply your own
-    data afterwards with 'set_document_extracted_data'.
+    extracted data are archived as a prior version, the new file is swapped in
+    and the version number goes up by one. The file must be a PDF, JPEG, PNG,
+    WebP, DOCX, XLSX, CSV or text file of at most 100 MB. Server-side AI
+    extraction then runs again on the new file (when its folder has an
+    extraction schema); set do_not_extract=True to skip it and supply your own
+    data afterwards with 'set_document_extracted_data'. Needs project
+    membership; a Viewer / Field member also needs the Edit permission on the
+    document's folder.
+
+    'file_path' is the file's path on your computer (local stdio server). On
+    the hosted server call 'begin_upload' first, send the bytes with
+    'put_upload', and pass the returned handle as file_path.
 
     Replacing the file of a record whose extracted data a person has audited
     overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
@@ -1909,8 +1997,10 @@ def get_document_history(document_id: str, page: int = 1, page_size: int = 25) -
     """Get a document's change history, newest first: each entry has the
     action, source (web, API, AI...), who made it, when, and changed_fields (a
     diff against the previous entry); 'snapshot' holds the full record state
-    after that change. Pages hold up to 200 entries ('page_size', default 25);
-    'count' and 'next' tell you whether there are more pages. Read only."""
+    after that change. Pages hold up to 200 entries ('page_size', default 25;
+    'page' starts at 1); 'count' and 'next' tell you whether there are more
+    pages. A deleted (archived) document is not found here until it is
+    restored. Read only."""
     page_size = max(1, min(int(page_size or 25), 200))
     result = client().get(
         f"/api/documents/{document_id}/history/", page=max(1, int(page or 1)), page_size=page_size
@@ -1942,8 +2032,11 @@ def list_drawings(
     status, type, package, dates). Pass page=2 and so on for more, page=0 for
     every drawing at once, and detail=True for every field of each one (large,
     it includes the extracted data: use it with filters, or use 'get_drawing').
-    Optionally filter by drawing_type, status, a search term
-    (title, drawing number or line number), a job id, a package id, or
+    Optionally filter by drawing_type (isometric/plan/elevation/detail/pid/
+    other), status (uploaded/processing/extracting/ready/mapped/approved/
+    rejected), a search term (title, drawing number or line number), a job id
+    (drawings linked to the job directly or through one of its packages), a
+    package id, or
     'updated_since': an ISO 8601 date-time such as 2026-10-01T00:00:00Z that
     returns only drawings written at or after it (any write counts, including
     extraction, rescans, revisions and file swaps). With updated_since the list
@@ -2007,10 +2100,13 @@ def update_drawing(
 
     Omit a field to leave it unchanged. An empty drawing_number, line_number, or
     sheet_number clears that field. Title and revision must be nonblank when
-    supplied.
+    supplied. Limits: drawing_number and line_number 100 characters, title 255,
+    sheet_number and revision 20. On a drawing that has extracted data, each
+    value you set is also copied into that data (revision as
+    'revision_number'), so the two stay in step.
 
     Changing these values on a drawing whose extracted data a person has audited
-    alters signed-off data. If the project requires 2FA for this sign-off, pass
+    alters signed-off data and clears that human-audit sign-off. If the project requires 2FA for this sign-off, pass
     the user's current authenticator code as totp_code (ask the user for it; one code per call).
     """
     pid = require_project()
@@ -2074,6 +2170,8 @@ def move_drawing_to_package(drawing_id: str, destination_package_id: str) -> str
     no upload, duplication, metadata edit, package removal, or project transfer.
     This is NOT placement of package tags on a large-format drawing (LFD).
     Already-assigned drawings return their current record without a write.
+    The move is refused when the package's type allows only some map item
+    types and the drawing holds items of another type.
     """
     pid = require_project()
     ids = {}
@@ -2116,9 +2214,11 @@ def move_drawing_to_package(drawing_id: str, destination_package_id: str) -> str
 @_tool('Upload Drawing')
 @_safe
 def upload_drawing(file_path: str, do_not_extract: bool = False) -> str:
-    """Upload an isometric drawing (PDF) to the current project. Multi-page PDFs
-    are split into one drawing per sheet. Set do_not_extract=True to skip the
-    server-side AI extraction.
+    """Upload an isometric drawing (PDF only, max 100 MB) to the current project,
+    unsorted (not filed into a package). Multi-page PDFs are split into one
+    drawing per sheet. Server-side AI extraction of each sheet starts in the
+    background; set do_not_extract=True to skip it (sheets are left 'ready' with
+    empty extracted data for you to fill in).
 
     Before calling this, do two things with the user:
     1. Ask which package the drawing belongs to. If they name one, use
@@ -2151,7 +2251,8 @@ def upload_drawing(file_path: str, do_not_extract: bool = False) -> str:
 @_safe
 def upload_large_format_drawing(file_path: str, do_not_extract: bool = False) -> str:
     """Upload a large-format drawing (P&ID, plan, elevation, overview) PDF to the
-    current project. Set do_not_extract=True to skip server-side AI extraction.
+    current project. Multi-page PDFs are split into one sheet per page. Server-side
+    AI extraction starts in the background; set do_not_extract=True to skip it.
 
     Before calling this, check whether it is a new revision of a large-format
     drawing already in the project - use 'list_drawings' (drawing_type filter)
@@ -2176,9 +2277,10 @@ def upload_large_format_drawing(file_path: str, do_not_extract: bool = False) ->
 @_tool('Upload Drawing To Package')
 @_safe
 def upload_drawing_to_package(package_id: str, file_path: str, do_not_extract: bool = False) -> str:
-    """Upload an isometric drawing (PDF) straight into a specific package in the
-    current project. Multi-page PDFs are split into one drawing per sheet. Set
-    do_not_extract=True to skip server-side AI extraction. If the drawing already
+    """Upload an isometric drawing (PDF only) straight into a specific package in
+    the current project. Multi-page PDFs are split into one drawing per sheet.
+    Server-side AI extraction starts in the background; set do_not_extract=True
+    to skip it. If the drawing already
     comes with its map items (a .zipmap), use 'upload_zipmap' instead - one request
     lands the drawing and every item together.
 
@@ -2206,12 +2308,15 @@ def upload_drawing_to_package(package_id: str, file_path: str, do_not_extract: b
 def upload_drawing_version(
     drawing_id: str, file_path: str, do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
-    """Upload a new revision of an existing drawing (a single-page PDF or image).
-    The current image and its data are archived as a prior version and the new
-    file is swapped in. Set do_not_extract=True to skip server-side extraction.
+    """Upload a new revision of an existing drawing: a single-page PDF or a JPEG,
+    PNG or WebP image (a multi-page PDF is rejected). The current file is
+    archived as a prior version and the new file is swapped in on the same
+    drawing id. The drawing's extracted data is cleared and AI extraction runs
+    again on the new file; set do_not_extract=True to skip that and leave the
+    data empty for you to fill.
 
-    Replacing the file of a record whose extracted data a person has audited
-    overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
+    A new revision clears the drawing's human-audit sign-off and replaces the
+    data that was audited. If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
     pid = require_project()
     name, fh, ctype = _open_file(file_path)
@@ -2233,9 +2338,11 @@ def upload_drawing_version(
 def upload_large_format_drawing_version(
     lfd_id: str, file_path: str, do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
-    """Upload a new revision of an existing large-format drawing. The current file
-    and its data are archived as a prior version. Set do_not_extract=True to skip
-    server-side extraction.
+    """Upload a new revision of an existing large-format drawing (a single-page
+    PDF or image; a multi-page PDF is rejected). The current file is archived as
+    a prior version, the extracted data is cleared and AI extraction runs again
+    on the new file; set do_not_extract=True to skip that and leave the data
+    empty.
 
     A new revision clears a human-audit sign-off on the current data.
     If the project requires 2FA for this sign-off, pass the user's current
@@ -2255,13 +2362,23 @@ def upload_large_format_drawing_version(
     return f"Uploaded new version '{name}' of large-format drawing {lfd_id}.\n\n{_pretty(result)}"
 
 
+def _export_variant(variant: str, allowed: tuple[str, ...]) -> str:
+    """The API renders the clean PDF for any variant it does not know, so a
+    typo would silently return the wrong file under the requested name."""
+    picked = (variant or "clean").strip().lower()
+    if picked not in allowed:
+        raise ValueError(f"variant must be one of {', '.join(allowed)} (got {variant!r}).")
+    return picked
+
+
 @_tool('Export Drawing', structured_output=False)
 @_safe
 def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean", schema_id: str = "",
                    as_link: bool = False) -> Any:
     """Render a drawing to a PDF. variant='clean' (default) is the bare drawing;
     variant='map' overlays its map items - give a schema_id to overlay only that
-    schema's items, or omit it for the combined map of all.
+    schema's items, or omit it for the combined map of all. schema_id is used
+    only with variant='map'. Nothing is changed in the project.
 
     On the local (stdio) server the PDF is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2270,6 +2387,7 @@ def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean",
     On the hosted server, as_link=True returns a short-lived download link instead
     of attaching the file - use it if your client corrupts or can't save attached
     file resources."""
+    variant = _export_variant(variant, ("clean", "map"))
     pid = require_project()
     return _download_file(
         f"/api/drawings/projects/{pid}/drawing/{drawing_id}/download/",
@@ -2277,7 +2395,7 @@ def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean",
         save_path,
         f"drawing-{drawing_id}-{variant}.pdf",
         as_link,
-        variant=variant or None,
+        variant=variant,
         schema_id=schema_id or None,
     )
 
@@ -2287,7 +2405,8 @@ def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean",
 def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str = "clean",
                                 as_link: bool = False) -> Any:
     """Render a large-format drawing to a PDF. variant='clean' (default) is the bare
-    drawing; variant='flagged' includes the flagged overlay.
+    drawing; variant='flagged' overlays its package-flag markups. Nothing is
+    changed in the project.
 
     On the local (stdio) server the PDF is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2296,6 +2415,7 @@ def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str =
     On the hosted server, as_link=True returns a short-lived download link instead
     of attaching the file - use it if your client corrupts or can't save attached
     file resources."""
+    variant = _export_variant(variant, ("clean", "flagged"))
     pid = require_project()
     return _download_file(
         f"/api/drawings/projects/{pid}/large-format/{lfd_id}/download/",
@@ -2303,18 +2423,20 @@ def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str =
         save_path,
         f"large-format-{lfd_id}-{variant}.pdf",
         as_link,
-        variant=variant or None,
+        variant=variant,
     )
 
 
 @_tool('Get Drawing Image', structured_output=False)
 @_safe
 def get_drawing_image(drawing_id: str, save_path: str = "", as_link: bool = False) -> Any:
-    """Get a drawing's rendered canvas image (PNG) - the raster you overlay map
-    items onto when building an HTML view. The response states the image's pixel
-    width/height; a map item's x_position/y_position are absolute pixels in that
-    same top-left-origin space, so they drop straight onto the image with no
-    rescaling.
+    """Get a drawing's rendered canvas image (normally a PNG) - the raster you
+    overlay map items onto when building an HTML view. The response states the
+    image's pixel width/height; a map item's x_position/y_position are absolute
+    pixels in that same top-left-origin space, so they drop straight onto the
+    image with no rescaling. Fails with 'not found' while the drawing has no
+    rendered image yet, and with 413 when the image is over the inline size cap
+    (the image has no other route; use 'export_drawing' for a PDF instead).
 
     On the local (stdio) server the image is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2331,11 +2453,13 @@ def get_drawing_image(drawing_id: str, save_path: str = "", as_link: bool = Fals
 @_tool('Get Large Format Drawing Image', structured_output=False)
 @_safe
 def get_large_format_drawing_image(lfd_id: str, save_path: str = "", as_link: bool = False) -> Any:
-    """Get a large-format drawing's rendered canvas image (PNG) - the raster you
-    overlay map items onto when building an HTML view. The response states the
-    image's pixel width/height; a map item's x_position/y_position are absolute
-    pixels in that same top-left-origin space, so they drop straight onto the image
-    with no rescaling.
+    """Get a large-format drawing's rendered canvas image (normally a PNG) - the
+    raster you overlay map items onto when building an HTML view. The response
+    states the image's pixel width/height; a map item's x_position/y_position are
+    absolute pixels in that same top-left-origin space, so they drop straight onto
+    the image with no rescaling. Fails with 'not found' while the drawing has no
+    rendered image yet, and with 413 when the image is over the inline size cap
+    (use 'export_large_format_drawing' for a PDF instead).
 
     On the local (stdio) server the image is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2375,7 +2499,10 @@ def list_map_items(drawing_id: str = "", schema_id: str = "", status: str = "", 
     dates). Pass page=2 and so on for more, page=0 for every item at once, and
     detail=True for every field of each one, including its custom data (large:
     use it with filters, or use 'get_map_item').
-    Optionally filter by drawing id, schema id, status, or a search term."""
+    Optionally filter by drawing id, schema id, status (exactly one of planned,
+    pending, in_progress, na, completed, accepted) or a search term (matched
+    against the label and the notes). Repairs are listed as items of their own.
+    Deleted items, and items on an archived drawing or package, are not listed."""
     pid = require_project()
     items, total, more = _list_page(
         "/api/mapping/items/",
@@ -2397,7 +2524,8 @@ _MAP_ITEM_ROW_KEYS = ("schema_name", "schema", "drawing", "drawing_number", "x_p
 @_safe
 def get_map_item(item_id: str) -> str:
     """Get one map item's full record, including its position (x_position,
-    y_position and the optional second point), status, and custom data. Useful to
+    y_position and the optional second point), status, sign-off stamps
+    (completed_by / accepted_by and when), and custom data. Useful to
     verify where an item landed, or to calibrate the coordinate system before
     placing a batch: compare an existing item's x/y against the drawing's pixel
     width/height from 'get_drawing' (see 'create_map_item' for the coordinate
@@ -2454,11 +2582,15 @@ def create_map_item(
     point - or spreading a point (PCF) weld into a box - degrades the weld map, so
     honor whichever form the source provides. flag_rotation is the flag's
     rotation in degrees; sheet_number targets a sheet on a multi-sheet drawing
-    (default 1).
+    (default 1). A position left out is stored as 0 (the top-left corner), and
+    one outside the drawing is silently moved to its nearest edge - check the
+    stored x/y in the reply.
 
-    Optionally assign it to a project member (assigned_to, a user id), set a
-    starting status (planned/pending/in_progress/na), and link it to a BIM model
-    element with bim_component_id. 'completed' and 'accepted' are sign-offs, so
+    Optionally add free-text notes, assign it to a project member (assigned_to,
+    a user id - an assignment notification is sent), set a starting status
+    (planned/pending/in_progress/na; default pending), and link it to a BIM model
+    element with bim_component_id. If the project auto-applies quality-hold
+    locks to this schema, the new item starts out locked. 'completed' and 'accepted' are sign-offs, so
     they are recorded only through 'mark_map_item_complete' /
     'mark_map_item_accepted', never set here.
 
@@ -2578,8 +2710,13 @@ def update_map_item(
     be edited or deleted until the lock is cleared; the API rejects the call
     with the lock message.
 
-    Setting a working status on a completed/accepted item removes that
-    sign-off, so it counts as a sign-off action. If the project requires 2FA
+    Three edits REMOVE the sign-off of a completed/accepted item: setting a
+    working status, changing its label, or changing its notes (filling in
+    blank notes does not; moving or rotating it does not). The item goes back
+    to pending (or the status you set) and a notification is sent, so confirm
+    with the user first. A repair's label cannot be changed, and a project can
+    restrict renaming to its admins. Removing a sign-off counts as a sign-off
+    action. If the project requires 2FA
     for this sign-off, pass the user's current authenticator code as totp_code
     (ask the user for it; one code per call)."""
     payload = _update_payload(
@@ -2639,7 +2776,9 @@ def bulk_create_map_items(drawing_id: str, schema_id: str, items: str) -> str:
     correctly, and keep the source geometry: PCF welds are single POINT welds,
     .weldb welds are RECTANGULAR (give each item's x_position_2/y_position_2) - see
     'create_map_item'. The batch is atomic: one invalid item rejects the whole
-    request.
+    request. As with 'create_map_item', the project's auto-numbering can replace
+    the labels (the reply lists the stored ones) and auto-applied quality-hold
+    locks are placed on the new items.
 
     'items' is a JSON array of objects, each with:
       - label       (required) the item's label
@@ -2653,10 +2792,15 @@ def bulk_create_map_items(drawing_id: str, schema_id: str, items: str) -> str:
                                         POINT (PCF) weld (see 'create_map_item')
       - flag_rotation                   optional flag rotation in degrees
       - notes                           optional per-item notes
+      - bim_component_id                optional id of the element in the source
+                                        BIM/CAD model (text)
       - data                            optional JSON object of the schema's custom
                                         fields; for fields backed by a controlled
                                         list, use that list item's 'pseudo_code'
                                         pill (from 'list_list_items'), not free text
+    Any other key (status, assigned_to, sheet_number...) is IGNORED here: every
+    item is created pending, unassigned, on sheet 1 - set those afterwards with
+    'update_map_item'.
 
     Example 'items':
       [{"label": "W1", "x_position": 120, "y_position": 340,
@@ -2691,15 +2835,17 @@ def bulk_update_map_items(
     Locked items must be unlocked first (see 'add_lock').
 
     This edits ONLY schema data fields. It cannot move (x_position/y_position/
-    flag_rotation), rename (label), change status, or reassign an item - supplying
-    any of those keys is rejected; use 'update_map_item' for those. Per item the supplied 'data' keys are MERGED
+    flag_rotation), rename (label), edit notes, or change the status, sheet or
+    assignee of an item - supplying any of those keys is rejected; use
+    'update_map_item' for those. Per item the supplied 'data' keys are MERGED
     into the item's existing data (given keys overwrite, omitted keys are left
     unchanged). For fields backed by a controlled list, use that list item's
     'pseudo_code' pill (from 'list_list_items') as the value.
 
-    HEADS UP: editing an item's QC content VOIDS any prior complete/accepted
-    sign-off on it - those items reset to pending and the response lists their ids
-    under 'buyoff_cleared'. Confirm with the user before re-editing already-signed-
+    HEADS UP: changing or clearing a data value that was already filled in VOIDS
+    any prior complete/accepted sign-off on that item (filling a blank field
+    keeps it) - those items reset to pending, a notification is sent, and the
+    response lists their ids under 'buyoff_cleared'. Confirm with the user before re-editing already-signed-
     off items. Voiding a sign-off this way counts as undoing it. If the project
     requires 2FA for this sign-off, pass the user's current authenticator code
     as totp_code (ask the user for it; one code per call). One code covers the
@@ -2743,6 +2889,13 @@ def mark_map_item_complete(item_id: str, totp_code: str | None = None) -> str:
     the user is responsible for this sign-off. For several items use
     'bulk_mark_map_items_complete' (one request, one 2FA code).
 
+    Rejected while the item has an active lock (quality hold) or an open
+    reference request, or when you lack the sign-off permission (or a required
+    training) for its type. Calling it on an item that is already complete
+    RE-STAMPS it with your name and the current time, replacing the earlier
+    signer; an accepted item stays accepted. To undo, use
+    'bulk_mark_map_items_complete' with undo=true.
+
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
     result = client().post(f"/api/mapping/items/{item_id}/mark-complete/", **_totp(totp_code))
@@ -2758,6 +2911,12 @@ def mark_map_item_accepted(item_id: str, totp_code: str | None = None) -> str:
     recorded under YOUR name. Only do this with the user's explicit go-ahead -
     the user is accountable for the acceptance. For several items use
     'bulk_mark_map_items_accepted' (one request, one 2FA code).
+
+    Rejected when the item is not complete yet, has an active lock (quality
+    hold) or an open reference request, or when you lack the acceptance
+    permission (or a required training) for its type. Calling it on an item
+    that is already accepted re-stamps the acceptance with your name and the
+    current time. To undo, use 'bulk_mark_map_items_accepted' with undo=true.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -2855,7 +3014,10 @@ def bulk_mark_map_items_complete(
     (and any acceptance) is removed instead - only on the user's explicit
     request. Items the API cannot change (no permission for the type, training
     required, active lock, open reference request, missing) are skipped and
-    listed; the result shows the outcome per item.
+    listed; the result shows the outcome per item. When NO item could be
+    changed for those reasons the call fails with the reason instead. An item
+    that is already complete is re-stamped with your name and the current time
+    (replacing the earlier signer); an accepted one is left unchanged.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -2884,8 +3046,11 @@ def bulk_mark_map_items_accepted(
 
     'item_ids' is comma-separated ids or a JSON array, all in one project. With
     undo=true the acceptance is removed instead (the completion stays) - only
-    on the user's explicit request. Skipped items are listed; the result shows
-    the outcome per item.
+    on the user's explicit request. Skipped items (no permission, training
+    required, active lock, open reference request, missing) are listed; the
+    result shows the outcome per item, and when NO item could be changed the
+    call fails with the reason instead. An item that is already accepted is
+    re-stamped with your name and the current time.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -2904,7 +3069,8 @@ def bulk_mark_map_items_accepted(
 @_safe
 def list_repair_codes() -> str:
     """List the repair codes used when adding a repair to a map item: R (Repair),
-    C (Cut-out), A (Adjustment), SC (Scope Change), RW (Rework)."""
+    C (Cut-out), A (Adjustment), SC (Scope Change), RW (Rework). The set is
+    fixed - the same for every project."""
     data = client().get_all("/api/mapping/items/repair-codes/")
     return _render_list("Repair codes:", data, empty="No repair codes found.")
 
@@ -2914,8 +3080,10 @@ def list_repair_codes() -> str:
 def add_map_item_repair(item_id: str, repair_code: str) -> str:
     """Record a repair against a map item (e.g. a weld). repair_code is one of
     R, C, A, SC, RW (see 'list_repair_codes'). The repair is created as a child
-    item with a system-derived label like W1.R1; you cannot add a repair to a
-    repair."""
+    map item (its own id, status pending) with a system-derived label like W1.R1
+    that cannot be edited; you cannot add a repair to a repair. Repairs are
+    never drawn on the map or its PDF - they appear in item lists, tables and
+    exports. A notification is sent."""
     result = client().post(
         f"/api/mapping/items/{item_id}/repair/", json={"repair_code": repair_code}
     )
@@ -3090,7 +3258,7 @@ def inspect_zipmap(file_path: str) -> str:
     return "\n".join(lines)
 
 
-@_tool('Upload Zipmap')
+@_tool('Upload Zipmap', destructive=True)
 @_safe
 def upload_zipmap(
     file_path: str,
@@ -3131,9 +3299,10 @@ def upload_zipmap(
     number, so re-sending a corrected map does not leave a duplicate behind. The
     replaced drawing is retained in the audit trail, but it stops appearing in
     drawing lists - and its map items go with it. Use 'replace' only when the user
-    has asked to supersede that drawing. Replacing a drawing that carries completed
-    or accepted map items, or a human-audit stamp, removes those sign-offs from the
-    live project. If the project requires 2FA for this sign-off, pass the user's current
+    has asked to supersede that drawing (it needs permission to archive drawings;
+    without it the API answers 403 and nothing is created). Replacing a drawing
+    that carries completed or accepted map items, or a human-audit stamp, removes
+    those sign-offs from the live project. If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
 
     'extracted_data' optionally overrides the archive's extracted_data.json with a
@@ -3152,6 +3321,11 @@ def upload_zipmap(
     from extracted_data's line_number, and is written to the drawing right after
     the upload (the result says whether that worked; if not, use
     'update_drawing'). Title and drawing number come from the header only.
+
+    The whole map travels as ONE JSON request with the PNG and PDF base64-encoded
+    inside it, and the API's hosting refuses request bodies over about 32 MB (a
+    bare 413) - roughly 24 MB of image plus PDF. A zipmap without a PDF is fine:
+    the API makes a one-page PDF from the PNG.
 
     Item coordinates travel as PIXELS of the zipmap's PNG (top-left origin, y down),
     which is exactly the space QC Database maps in, so nothing is rescaled. If this
@@ -3258,7 +3432,8 @@ def upload_zipmap(
 @_safe
 def list_fillable_templates() -> str:
     """List document folders that publish a fillable PDF template (RIR, inspection
-    checklist, test report...) you can fill out and file."""
+    checklist, test report...) you can fill out and file. Each row's folder_id
+    is what the other fillable-template tools take."""
     pid = require_project()
     data = client().get_all(f"/api/documents/projects/{pid}/fillable-templates/")
     return _render_list("Fillable PDF templates:", data)
@@ -3267,8 +3442,11 @@ def list_fillable_templates() -> str:
 @_tool('Get Fillable Template', read_only=True)
 @_safe
 def get_fillable_template(folder_id: str) -> str:
-    """Read a fillable template's form fields and its project-resolved autofill
-    values, so you know what to fill in before downloading and submitting it."""
+    """Read a fillable template's form fields (name and type: text, checkbox,
+    radio, dropdown) and its autofill map resolved against the current project
+    (the value to put in each mapped field), so you know what to fill in before
+    downloading and submitting it. folder_id comes from
+    'list_fillable_templates'."""
     pid = require_project()
     return _pretty(client().get(f"/api/documents/projects/{pid}/fillable-templates/{folder_id}/"))
 
@@ -3300,11 +3478,15 @@ def submit_fillable_template(
     do_not_extract: bool = False,
     totp_code: str | None = None,
 ) -> str:
-    """Submit a filled PDF back into a template's folder as a document. Re-using a
-    file_name creates a new version of that document. Set do_not_extract=True if
-    you will supply the extracted JSON yourself. Note: filling the PDF stores the
-    signed record; to also populate structured fields, follow up with
-    'set_document_extracted_data' on the returned document.
+    """Submit a filled PDF (a real PDF, max 100 MB) into a template's folder as a
+    project document. file_name is the document's name and defaults to the
+    uploaded file's own name. If a document with that name already exists in the
+    folder, this adds a NEW VERSION of it (when you may edit that folder's
+    documents; otherwise a separate document is created) - so give a distinct
+    file_name for a separate record. The folder's AI extraction runs in the
+    background unless do_not_extract=True; set that if you will supply the
+    extracted JSON yourself with 'set_document_extracted_data' on the returned
+    document.
 
     Replacing the file of a record whose extracted data a person has audited
     overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
@@ -3334,8 +3516,9 @@ def submit_fillable_template(
 @_tool('List Form Submissions', read_only=True)
 @_safe
 def list_form_submissions(form_schema: str = "", status: str = "") -> str:
-    """List inspection-form submissions in the current project. Optionally filter
-    by a form schema id or status (draft/completed)."""
+    """List inspection-form submissions in the current project, with their field
+    data. Optionally filter by a form schema id (from 'list_form_schemas') or
+    status ('draft' or 'completed')."""
     pid = require_project()
     data = client().get_all(
         f"/api/forms/projects/{pid}/submissions/",
@@ -3356,8 +3539,9 @@ def create_form_submission(
     """Start a new inspection-form submission from a form schema id. Call
     'list_form_schemas' first to read that schema's field definitions, then pass
     'data' as an (optional) JSON object of initial field values keyed by those
-    fields. It is created as a draft; use 'complete_form_submission' to lock it
-    once finished. (Drafts are never 2FA-gated, so this tool takes no
+    fields. 'title' is optional free text and 'report_date' an optional date
+    (YYYY-MM-DD). It is created as a draft; use 'complete_form_submission' to
+    lock it once finished. (Drafts are never 2FA-gated, so this tool takes no
     totp_code.)"""
     pid = require_project()
     payload: dict[str, Any] = {"form_schema": form_schema}
@@ -3388,9 +3572,12 @@ def update_form_submission(
     report_date: str = "",
     data: str = "",
 ) -> str:
-    """Fill in (update) a draft form submission's title, report_date, and/or field
-    values. 'data' is a JSON object that replaces the submission's data. Completed
-    (locked) submissions cannot be edited."""
+    """Fill in (update) a draft form submission's title, report_date (YYYY-MM-DD),
+    and/or field values. 'data' is a JSON object that REPLACES the submission's
+    whole data - read the draft with 'get_form_submission' and send every field
+    you want kept, not only the changed ones. Blank arguments are left alone
+    (this tool cannot empty the title or date). Each change is recorded as a
+    revision. Completed (locked) submissions cannot be edited."""
     pid = require_project()
     payload: dict[str, Any] = {}
     if title:
@@ -3411,8 +3598,10 @@ def update_form_submission(
 @_safe
 def complete_form_submission(submission_id: str, totp_code: str | None = None) -> str:
     """Mark a form submission complete. Completed forms are evidence that can
-    satisfy reference requests. This locks the submission - only do it when the
-    user confirms the form is finished.
+    satisfy reference requests. This locks the submission against further
+    edits, is recorded under your name, and cannot be undone from here - only do
+    it when the user confirms the form is finished. A submission that is already
+    completed is rejected.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -3430,6 +3619,14 @@ def complete_form_submission(submission_id: str, totp_code: str | None = None) -
 # validate the vocabulary here to give callers a clear, stable set of values.
 # Remove this local check once the API enforces the same enum natively.
 _NOTE_SEVERITIES = ("severe_issue", "issue", "questionable", "neutral", "positive")
+
+
+def _one_of(name: str, value: str, allowed: tuple[str, ...]) -> str:
+    """A filter value, lower-cased, that must be one of 'allowed'."""
+    picked = (value or "").strip().lower()
+    if picked not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(allowed)} (got {value!r}).")
+    return picked
 
 
 def _check_page_url(page_url: str) -> str:
@@ -3459,8 +3656,10 @@ def create_note(
 ) -> str:
     """Create a note (observation, action item, issue) on the current project.
     Optionally make it private, set a severity, anchor it to a page_url, and
-    assign (@mention) it to a project member by their user id. severity, when
-    given, must be one of: severe_issue, issue, questionable, neutral, positive.
+    assign (@mention) it to an active project member by their user id (see
+    'list_project_members'). severity, when given, must be one of: severe_issue,
+    issue, questionable, neutral, positive (default neutral). A private note is
+    visible only to you and the person it is assigned to.
 
     'page_url' must be a RELATIVE app path starting with a single '/', e.g.
     /projects/<project_id>/drawings/<drawing_id>/ (max 500 characters).
@@ -3487,14 +3686,18 @@ def create_note(
 @_tool('List Notes', read_only=True)
 @_safe
 def list_notes(status: str = "all", mine_only: bool = False) -> str:
-    """List the notes of the current project that you can see: the public
-    notes feed, plus your own private notes (nobody else's private notes are
-    ever listed). status can be 'all' (default), 'open', or 'resolved'.
-    mine_only=True lists only the notes you wrote, public and private. Each
-    row says whether the note is open or resolved, and marks a private one."""
+    """List the notes of the current project that you can see, newest first:
+    the public notes feed, plus the private notes you wrote or were assigned
+    (@mentioned) on (no other private note is ever listed). status can be
+    'all' (default), 'open', or 'resolved'. mine_only=True lists only the
+    notes you wrote or were assigned, public and private. Each row says
+    whether the note is open or resolved, and marks a private one."""
     pid = require_project()
     # Match list_reference_requests: "all" means "no status filter", not status=all.
-    st = None if (status or "all").lower() == "all" else status
+    # The API ignores a status it does not know (it lists everything), so a
+    # value like 'Open' or 'closed' must not reach it as-is.
+    st = _one_of("status", status or "all", ("all", "open", "resolved"))
+    st = None if st == "all" else st
     # The feed is public notes only, so a private note its author had just made
     # was in no listing at all. The author's own notes come from /mine/.
     mine = client().get_all(f"/api/notes/projects/{pid}/mine/", status=st)
@@ -3523,7 +3726,11 @@ def list_notes(status: str = "all", mine_only: bool = False) -> str:
 @_tool('Resolve Note', idempotent=True)
 @_safe
 def resolve_note(note_id: str, resolution: str = "") -> str:
-    """Mark a note resolved, with an optional resolution comment."""
+    """Mark a note resolved under your name and the current time. The optional
+    'resolution' text is stored as the note's follow-up, replacing any follow-up
+    already there. Resolving an already-resolved note re-stamps it with your
+    name. There is no tool to reopen a note. A private note can be resolved only
+    by its author or the person it is assigned to."""
     pid = require_project()
     payload = {"resolution": resolution} if resolution else None
     result = client().post(f"/api/notes/projects/{pid}/{note_id}/resolve/", json=payload)
@@ -3542,8 +3749,10 @@ def list_itp_line_items(
     assigned_to: str = "",
 ) -> str:
     """List ITP (Inspection & Test Plan) line items in the current project -
-    the required inspection/test steps. Optionally filter by package id, by
-    completed / accepted (true or false), and by an assignee user id."""
+    the required inspection/test steps - every matching line with all its
+    fields, in ITP order (no paging). Optionally filter by package id, by
+    completed / accepted (true = only those that are, false = only those that
+    are not), and by an assignee user id. Deleted lines are not listed."""
     pid = require_project()
     data = client().get_all(
         f"/api/packages/projects/{pid}/itp-line-items/",
@@ -3579,11 +3788,15 @@ def create_itp_line_item(
     expected_custom_form: str = "",
     photo_required: Optional[bool] = None,
 ) -> str:
-    """Create an ITP line item under a package (the package id is required). You can
-    set the activity, inspection_frequency, acceptance_criteria, governing_standard,
-    an assignee and due_date, and the evidence requirements: expected_document_type
+    """Create an ITP line item under a package of the current project ('package'
+    is the package id, required). All other fields are optional: the activity
+    (activity_description, activity_code), inspection_frequency,
+    acceptance_criteria and governing_standard are free text; assigned_to is the
+    user id of an active project member (an assignment notification is sent);
+    due_date is YYYY-MM-DD. The evidence requirements are expected_document_type
     (a document folder id), expected_custom_form (a form schema id), and
-    photo_required."""
+    photo_required - when true the line cannot be completed until a photo is
+    attached to it."""
     pid = require_project()
     payload: dict[str, Any] = {"package": package}
     if activity_description:
@@ -3627,8 +3840,13 @@ def update_itp_line_item(
 ) -> str:
     """Update an ITP line item's editable fields (activity, assignee, due date, and
     the evidence requirements expected_document_type, expected_custom_form, and
-    photo_required). Only the fields you supply are changed. This does not mark it
-    complete or accepted - use the dedicated buy-off tools for that."""
+    photo_required; same formats as 'create_itp_line_item'). Only the fields you
+    supply are changed, and a blank argument is left alone - this tool cannot
+    empty a field (unassign, drop a due date or an evidence requirement), move
+    the line to another package or reorder it; do that in the web app. A new
+    assignee gets a notification. A line under an active lock (quality hold)
+    cannot be edited. This does not mark it complete or accepted and does not
+    touch an existing sign-off - use the dedicated buy-off tools for that."""
     pid = require_project()
     payload: dict[str, Any] = {}
     if activity_description:
@@ -3667,6 +3885,12 @@ def mark_itp_complete(item_id: str, totp_code: str | None = None) -> str:
     responsible for the sign-off. For several lines use 'bulk_mark_itp_complete'
     (one request, one 2FA code).
 
+    Rejected while the line has an active lock (quality hold), an open reference
+    request, or a required photo that is not attached yet. Calling it on a line
+    that is already complete RE-STAMPS it with your name and the current time,
+    replacing the earlier signer. To undo, use 'bulk_mark_itp_complete' with
+    undo=true.
+
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
     pid = require_project()
@@ -3682,6 +3906,12 @@ def mark_itp_accepted(item_id: str, totp_code: str | None = None) -> str:
     """Mark an ITP line item accepted (must already be complete). This is a buy-off
     recorded under YOUR name. Only do this with the user's explicit go-ahead.
     For several lines use 'bulk_mark_itp_accepted' (one request, one 2FA code).
+
+    Rejected when the line is not complete yet, or has an active lock (quality
+    hold), an open reference request, or a required photo that is missing.
+    Calling it on a line that is already accepted re-stamps the acceptance with
+    your name and the current time. To undo, use 'bulk_mark_itp_accepted' with
+    undo=true.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -3743,7 +3973,9 @@ def bulk_mark_itp_complete(item_ids: str, undo: bool = False, totp_code: str | N
     (and any acceptance) is removed instead - only on the user's explicit
     request. The result lists each line as changed, skipped (lock, open
     reference request, missing required photo - with the reason) or unchanged
-    (already complete).
+    (already complete - unlike 'mark_itp_complete', a batch never re-signs a
+    line someone already signed). When every line is skipped the call fails
+    with the reason instead.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -3764,7 +3996,9 @@ def bulk_mark_itp_accepted(item_ids: str, undo: bool = False, totp_code: str | N
     of this project, else nothing is written. Lines not yet complete are
     skipped. With undo=true the acceptance is removed instead - only on the
     user's explicit request. The result lists each line as changed, skipped
-    (with the reason) or unchanged (already accepted).
+    (not complete, lock, open reference request, missing required photo - with
+    the reason) or unchanged (already accepted; it is not re-signed). When
+    every line is skipped the call fails with the reason instead.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -3870,14 +4104,15 @@ def list_locks(status: str = "", item_type: str = "", item_id: str = "") -> str:
     always safe. Optionally filter by status ('locked' for active holds still
     blocking turn-in, 'unlocked' for cleared ones kept on record, or 'all'), and/or
     narrow to one item by giving item_type ('map_item' or 'itp_line_item') together
-    with that item's item_id. A 'locked' hold means that item cannot be turned in
+    with that item's item_id (item_type alone filters nothing). A 'locked' hold means that item cannot be turned in
     until an authorized inspector clears it - do not clear one on your own. Locks
     that were withdrawn ('delete_lock') are not listed here; they stay in the audit
     trail only."""
     pid = require_project()
     params: dict[str, Any] = {}
     if status:
-        params["status"] = status
+        # The API lists every lock for a status it does not know ('Locked').
+        params["status"] = _one_of("status", status, ("all", "locked", "unlocked"))
     if item_id:
         it = _check_lock_item_type(item_type)
         params[it] = item_id  # -> ?map_item=<id> or ?itp_line_item=<id>
@@ -3913,8 +4148,8 @@ def add_lock(
     witness/hold point (fit-up inspection, tack-up inspection, weld-area cleanliness
     check, FME inspection, final-closure inspection, boiler-tube FME sponge-in/
     sponge-out, etc.). Once placed, the item is FROZEN until an authorized
-    inspector clears the hold: regular users CANNOT turn it in (mark complete) or
-    accept it, and NOBODY can edit or delete it through any write path
+    inspector clears the hold: NOBODY can turn it in (mark complete), accept it,
+    or undo those sign-offs, and NOBODY can edit or delete it through any write path
     ('update_map_item', 'bulk_update_map_items', delete) - those calls are
     rejected with the lock message. This is a real-world quality gate, not a
     security or access control.
@@ -3930,8 +4165,9 @@ def add_lock(
     one. 'item_type' is 'map_item' or 'itp_line_item' and 'item_id' is that item's id
     (it must be in the current project). Optionally assign the hold to a project member (assigned_to =
     their user id) and/or a user type (assigned_user_type = a user type id) - those
-    are who is expected to perform the inspection. Only one active lock of a given
-    type may exist on an item; placing a duplicate is rejected."""
+    are who is expected to perform the inspection (a notification is sent). Only
+    one active lock of a given type may exist on an item; placing a duplicate is
+    rejected. You also need the project's permission to place that lock type."""
     pid = require_project()
     _check_lock_item_type(item_type)
     payload: dict[str, Any] = {
@@ -3978,15 +4214,17 @@ def unlock_lock(lock_id: str, totp_code: str | None = None) -> str:
     )
 
 
-@_tool('Assign Lock')
+@_tool('Assign Lock', destructive=True, idempotent=True)
 @_safe
 def assign_lock(lock_id: str, assigned_to: str = "", assigned_user_type: str = "") -> str:
     """Set who a quality-hold lock is assigned to - the person/user type expected to
     perform the inspection at this hold point. The lock's assignment becomes exactly
     what you supply: give assigned_to (a project member's user id) and/or
     assigned_user_type (a user type id). Anything you leave blank is CLEARED, so call
-    with both blank to unassign the lock entirely. This changes assignment only - it
-    does not unlock or delete the hold.
+    with both blank to unassign the lock entirely - so to change only one of the
+    two, read the lock with 'get_lock' and pass the other one again. This changes
+    assignment only - it does not unlock or delete the hold. A notification is
+    sent. Allowed only if the API permits you (see can_reassign on 'get_lock').
 
     Reassigning changes who is responsible for a witness point, so do it ONLY when
     the lock's owner/author or an authorized inspector/admin explicitly asks. Do not
@@ -4125,7 +4363,12 @@ def list_photos(object_type: str, object_id: str) -> str:
 def attach_photo(object_type: str, object_id: str, file_path: str, caption: str = "") -> str:
     """Attach a photo to an object. object_type is one of drawing, formsubmission,
     itplineitem, job, listitem, mapitem, package, shipperlineitem (for example
-    object_type='mapitem' with that item's id). Optionally add a caption."""
+    object_type='mapitem' with that item's id). Optionally add a caption.
+
+    'file_path' is one image file (JPEG, PNG, GIF or WebP, up to 10 MB): a local
+    path on the local (stdio) server, or the handle from 'begin_upload' on the
+    hosted server. An object holds at most 100 photos; its first photo becomes
+    its thumbnail. Sends the project's photo-uploaded notification."""
     pid = require_project()
     name, fh, ctype = _open_file(file_path)
     try:
@@ -4173,7 +4416,9 @@ def create_reference_request(
     """Create a reference request (record that a source item still needs proof).
     item_type is map_item, itp_line_item, or list_item. reference_type is 'document'
     (then give document_folder) or 'custom_form' (then give form_schema).
-    Optionally assign it to a project member and add a description."""
+    Optionally assign it to an active project member ('assigned_to' is a user
+    id; the assignee is notified) and add a description (up to 500 characters).
+    document_folder / form_schema are ids."""
     pid = require_project()
     payload: dict[str, Any] = {
         "reference_type": reference_type,
@@ -4199,8 +4444,8 @@ def create_reference_request(
 @_tool('List References', read_only=True)
 @_safe
 def list_references(source_type: str, source_id: str) -> str:
-    """List the references already attached to a source item. source_type is
-    map_item, list_item, or itp_line_item."""
+    """List the references already attached to a source item, newest first.
+    source_type is map_item, list_item, itp_line_item, or drawing."""
     pid = require_project()
     data = client().get_all(f"/api/references/projects/{pid}/{source_type}/{source_id}/")
     return _render_list(f"References on {source_type} {source_id}:", data)
@@ -4224,8 +4469,11 @@ def create_reference(
     attach a supporting document such as an MTR to a drawing). target_type is
     'document' or 'form' (a form submission). status, when given, must be one of:
     pass (the API default), fail, compliant, non-compliant, or pending-review
-    (a human has not yet decided). Creating a matching reference fulfils any open
-    reference request for that item."""
+    (a human has not yet decided). 'note' is optional (up to 255 characters).
+
+    This only creates the link. Unlike linking in the web app, it does NOT mark
+    an open reference request for that item fulfilled: the request stays open
+    (check with 'list_reference_requests')."""
     pid = require_project()
     payload: dict[str, Any] = {"target_type": target_type, "target_id": target_id}
     if status:
@@ -4250,8 +4498,10 @@ def create_reference(
 @_safe
 def turnover_report() -> str:
     """Summarize how close the current project is to a complete turnover package:
-    open vs. fulfilled reference requests (the 'what's missing' list), and ITP
-    line items not yet completed or accepted."""
+    counts of open and fulfilled reference requests (the 'what's missing'
+    list), counts of ITP line items not yet completed and not yet accepted, and
+    the first 15 open requests with their assignee. It looks at nothing else
+    (not map item buy-off, locks or documents). Takes no arguments."""
     pid = require_project()
     c = client()
     truncated = False
@@ -4290,10 +4540,12 @@ def turnover_report() -> str:
                 who = r.get("assigned_to_name") or r.get("assigned_to") or "unassigned"
                 lines.append(f"  - {_name_of(r)} (assignee: {who})")
     if not open_reqs and not itp_incomplete and not itp_unaccepted:
-        lines += ["", "Nothing outstanding here - this scope looks turnover-ready."]
+        lines += ["", "No open reference requests and no ITP line items waiting on "
+                  "completion or acceptance."]
     else:
-        lines += ["", "Use 'list_reference_requests' to see the full punch list and "
-                  "'create_reference' to close items out as you provide evidence."]
+        lines += ["", "Use 'list_reference_requests' to see the full punch list. "
+                  "'create_reference' links evidence to an item; it does not mark an "
+                  "open request fulfilled."]
     return "\n".join(lines)
 
 
@@ -4307,7 +4559,8 @@ def turnover_report() -> str:
 # and receiving notes work on locked shippers. Every step the web app offers is
 # here, with the web app's rules (qcdatabase.ai #124). Writes need the
 # shippers:write scope and the same project write rule as the web app; types
-# and locations need a Project Admin.
+# and locations need a Project Admin. Deleting a type or a location is a soft
+# delete: it leaves the lists, and shippers that have it keep it.
 @_tool('List Shippers', read_only=True)
 @_safe
 def list_shippers(search: str = "", drawing_id: str = "", external_ref: str = "") -> str:
@@ -4373,7 +4626,8 @@ def list_shipper_types() -> str:
     """List the shipper types configured for the current project. A type
     supplies a new shipper's default send / receive locations and notes, its
     checklists, and its allowed statuses ('statuses'). Use a type's id with
-    'create_shipper'. Project Admins manage them with 'create_shipper_type',
+    'create_shipper'. Deleted types are not listed, though shippers that had
+    one keep it. Project Admins manage them with 'create_shipper_type',
     'update_shipper_type' and 'delete_shipper_type'."""
     pid = require_project()
     return _render_list("Shipper types:", client().get_all(f"/api/shippers/projects/{pid}/types/"))
@@ -4384,7 +4638,8 @@ def list_shipper_types() -> str:
 def list_shipper_locations() -> str:
     """List the shipper locations (shops, sites, yards) configured for the
     current project. Use a location's id for a shipper's send_location /
-    receive_location. Project Admins manage them with 'create_shipper_location',
+    receive_location. Deleted locations are not listed, though shippers that
+    used one keep it. Project Admins manage them with 'create_shipper_location',
     'update_shipper_location' and 'delete_shipper_location'."""
     pid = require_project()
     return _render_list("Shipper locations:", client().get_all(f"/api/shippers/projects/{pid}/locations/"))
@@ -4429,10 +4684,11 @@ def create_shipper(
     nothing is created, not even the shipper.
 
     The shipper is created as draft, so it stays editable; use
-    'set_shipper_status' to move it on (which locks it). Needs write access to
-    the project: Project Admins, Managers and Inspectors have it; a Viewer /
-    Field member only if their user type has the Shippers Create permission
-    (plus Shippers Edit when 'line_items' is given)."""
+    'set_shipper_status' to move it on (which locks it). Sends the
+    shipper-created notification. Needs the shippers:write scope and write
+    access to the project: Project Admins, Managers and Inspectors have it; a
+    Viewer / Field member only if their user type has the Shippers Create
+    permission (plus Shippers Edit when 'line_items' is given)."""
     payload: dict[str, Any] = {"shipper_type": shipper_type}
     payload.update(_update_payload(
         {"title": title, "shipment_date": shipment_date, "send_location": send_location,
@@ -4468,7 +4724,8 @@ def update_shipper(
 
     A locked shipper (any status other than draft) cannot be edited: the API
     answers 409 shipper_locked; 'unlock_shipper' puts it back to draft. Use
-    'set_shipper_status' to change the status. Needs write access to the
+    'set_shipper_status' to change the status. Sends the shipper-updated
+    notification. Needs the shippers:write scope and write access to the
     project: Project Admins, Managers and Inspectors have it; a Viewer / Field
     member only if their user type has the Shippers Edit permission."""
     payload = _update_payload(
@@ -4492,16 +4749,16 @@ def set_shipper_status(shipper_id: str, status: str, totp_code: str | None = Non
     of the shipper's available_statuses (see 'get_shipper'; they come from its
     type, or draft / shipped / received when it has none).
 
-    Any status other than draft LOCKS the shipper: its header and line items can
-    no longer be edited or removed. A locked shipper can still move between
+    Any status other than draft LOCKS the shipper: its header and line items
+    can no longer be edited or removed. A locked shipper can still move between
     non-draft statuses. To go back to draft use 'unlock_shipper' (this tool
     refuses 'draft' so an unlock is always explicit). Setting 'received' only
     changes the status; receive the lines with 'receive_shipper_line_item' and
-    tick the checklists with 'confirm_shipper_checklist_item'. Confirm with the
-    user before locking a shipper. Needs write
-    access to the project: Project Admins, Managers and Inspectors have it; a
-    Viewer / Field member only if their user type has the Shippers Edit
-    permission.
+    tick the checklists with 'confirm_shipper_checklist_item'. Sends the
+    shipper-updated notification. Confirm with the user before locking a
+    shipper. Needs the shippers:write scope and write access to the project:
+    Project Admins, Managers and Inspectors have it; a Viewer / Field member
+    only if their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4526,9 +4783,9 @@ def delete_shipper(shipper_id: str, totp_code: str | None = None) -> str:
     app (other members get a 403).
 
     This is a SOFT delete: the shipper and its lines stop appearing, but the
-    records are kept with who deleted them and when. The API refuses (409) a
-    locked shipper (any status other than draft) and a shipper with any received
-    line item. Confirm with the user first.
+    records are kept with who deleted them and when (the API has no restore).
+    The API refuses (409) a locked shipper (any status other than draft) and a
+    shipper with any received line item. Confirm with the user first.
 
     Deleting a shipper that carries checklist confirmations removes those
     sign-offs. If the project requires 2FA for this sign-off, pass the user's
@@ -4562,9 +4819,10 @@ def add_shipper_line_items(shipper_id: str, line_items: str) -> str:
     [{"drawing": "<drawing id>"},
      {"line_item_type": "non_drawing_item", "item_description": "Gasket kit", "quantity": 4}]
 
-    A locked shipper answers 409 shipper_locked. Needs write access to the
-    project: Project Admins, Managers and Inspectors have it; a Viewer / Field
-    member only if their user type has the Shippers Edit permission."""
+    A locked shipper answers 409 shipper_locked. Needs the shippers:write scope
+    and write access to the project: Project Admins, Managers and Inspectors
+    have it; a Viewer / Field member only if their user type has the Shippers
+    Edit permission."""
     items = _shipper_line_items_arg(line_items)
     pid = require_project()
     result = client().post(f"/api/shippers/projects/{pid}/{shipper_id}/line-items/", json=items)
@@ -4589,9 +4847,10 @@ def update_shipper_line_item(
     item needs a description, and its quantity falls back to 1).
 
     The API answers 409 shipper_locked when the shipper is locked and
-    line_item_received when the line was already received. Needs write access to
-    the project: Project Admins, Managers and Inspectors have it; a Viewer /
-    Field member only if their user type has the Shippers Edit permission."""
+    line_item_received when the line was already received. Needs the
+    shippers:write scope and write access to the project: Project Admins,
+    Managers and Inspectors have it; a Viewer / Field member only if their user
+    type has the Shippers Edit permission."""
     payload = _update_payload(
         {"item_description": item_description, "quantity": quantity, "sort_order": sort_order},
         clear,
@@ -4613,9 +4872,10 @@ def remove_shipper_line_item(shipper_id: str, item_id: str) -> str:
     stops appearing but is kept on record with who removed it and when.
 
     The API answers 409 shipper_locked when the shipper is locked and
-    line_item_received when the line was already received. Needs write access to
-    the project: Project Admins, Managers and Inspectors have it; a Viewer /
-    Field member only if their user type has the Shippers Edit permission."""
+    line_item_received when the line was already received. Needs the
+    shippers:write scope and write access to the project: Project Admins,
+    Managers and Inspectors have it; a Viewer / Field member only if their user
+    type has the Shippers Edit permission."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/{shipper_id}/line-items/{item_id}/")
     return (
@@ -4656,9 +4916,9 @@ def unlock_shipper(shipper_id: str, totp_code: str | None = None) -> str:
     Checklist confirmations, received lines and notes are kept. Confirm with
     the user first: a shipped shipper is usually locked on purpose.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission.
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4787,9 +5047,9 @@ def confirm_shipper_checklist_item(
     confirming a different item; read the shipper again. Works on locked
     (shipped) shippers, as in the web app.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission. For several items use
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission. For several items use
     'bulk_confirm_shipper_checklist_items' (one request, one 2FA code).
 
     If the project requires 2FA for this sign-off, pass the user's current
@@ -4814,12 +5074,12 @@ def unconfirm_shipper_checklist_item(
     first confirmation, so edits to the shipper type cannot move a
     confirmation. Pass the item text you read as 'item': if the checklist
     changed since, the API answers 409 checklist_changed instead of
-    confirming a different item; read the shipper again. Works on locked
+    clearing a different item; read the shipper again. Works on locked
     (shipped) shippers, as in the web app.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission. For several items use
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission. For several items use
     'bulk_unconfirm_shipper_checklist_items' (one request, one 2FA code).
 
     If the project requires 2FA for this sign-off, pass the user's current
@@ -4839,9 +5099,9 @@ def bulk_confirm_shipper_checklist_items(
     recording you as the confirmer, like 'confirm_shipper_checklist_item'. Only
     confirm what the user has actually checked; confirm the list with them first.
 
-    'kind' is outgoing or receiving. 'indexes' is comma-separated zero-based
-    positions (or a JSON array) in the shipper's outgoing_checklist_items /
-    receiving_checklist_items (see 'get_shipper'). 'expected_items' optionally
+    'kind' is outgoing or receiving. 'indexes' is up to 500 comma-separated
+    zero-based positions (or a JSON array) in the shipper's
+    outgoing_checklist_items / receiving_checklist_items (see 'get_shipper'). 'expected_items' optionally
     gives, as a JSON array parallel to 'indexes', the item text you read at each
     index: if any differs the API refuses the whole request (409
     checklist_changed). All or nothing: a bad index refuses the whole request.
@@ -4882,9 +5142,9 @@ def receive_shipper_line_item(shipper_id: str, item_id: str, totp_code: str | No
     For several lines use 'bulk_receive_shipper_line_items' (one request, one
     2FA code).
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission.
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4898,11 +5158,13 @@ def receive_shipper_line_item(shipper_id: str, item_id: str, totp_code: str | No
 @_tool('Unreceive Shipper Line Item', destructive=True, idempotent=True)
 @_safe
 def unreceive_shipper_line_item(shipper_id: str, item_id: str, totp_code: str | None = None) -> str:
-    """Undo receiving a line item (clears received_by and received_at).
+    """Undo receiving a line item (clears received_by and received_at), so it
+    can be edited or removed again once the shipper is draft. Works on locked
+    (shipped) shippers. Only on the user's explicit request.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission.
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4975,7 +5237,8 @@ def bulk_unreceive_shipper_line_items(
 ) -> str:
     """Undo receiving several line items of one shipper in one request (clears
     received_by / received_at), like 'unreceive_shipper_line_item'. Only on the
-    user's explicit request. All or nothing.
+    user's explicit request. 'item_ids' is up to 500 comma-separated ids or a
+    JSON array; all or nothing.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -4996,12 +5259,13 @@ def list_shipper_note_categories() -> str:
 def add_shipper_line_item_note(shipper_id: str, item_id: str, category: str, text: str = "") -> str:
     """Add a receiving note to a line item, e.g. category='some_damaged', text='2
     flanges dented'. 'category' is a key from
-    'list_shipper_note_categories'. The note records you and the time. Works
-    on locked (shipped) shippers.
+    'list_shipper_note_categories'. 'text' is optional (up to 2000
+    characters). The note records you and the time. Works on locked (shipped)
+    shippers.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     if not (category or "").strip():
         raise ValueError("Supply a category; 'list_shipper_note_categories' lists them.")
     payload: dict[str, Any] = {"category": category.strip()}
@@ -5018,11 +5282,13 @@ def add_shipper_line_item_note(shipper_id: str, item_id: str, category: str, tex
 @_safe
 def remove_shipper_line_item_note(shipper_id: str, item_id: str, note_id: str) -> str:
     """Remove a receiving note from a line item by its id (the 'id' in the line's
-    'notes', see 'list_shipper_line_items'). Confirm with the user first.
+    'notes', see 'list_shipper_line_items'). The note is removed for good (not
+    a soft delete). Works on locked (shipped) shippers. Confirm with the user
+    first.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/{shipper_id}/line-items/{item_id}/notes/{note_id}/")
     return f"Note {note_id} removed from line item {item_id}."
@@ -5036,9 +5302,9 @@ def reorder_shipper_line_items(shipper_id: str, item_ids: str) -> str:
     separated or a JSON array); the API refuses a partial list. A locked
     shipper answers 409 shipper_locked.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     ids = _ids_arg("item_ids", item_ids)
     pid = require_project()
     result = client().post(
@@ -5056,9 +5322,9 @@ def audit_shipper(shipper_id: str) -> str:
     uses AI and is refused when AI is off for the workspace). The result is
     stored on the shipper (audit_results, audit_run_at) and returned.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     pid = require_project()
     result = client().post(f"/api/shippers/projects/{pid}/{shipper_id}/audit/")
     lines = result.get("audit_results", []) if isinstance(result, dict) else []
@@ -5083,9 +5349,11 @@ def export_shipper_pdf(
     its checklists, receiving notes ('include_comments'), drawings, drawing QR
     codes and photos.
 
-    On the local (stdio) server it is written to 'save_path' on disk; on the
-    hosted server it is returned inline over the MCP connection (save it from
-    the attached file resource), and 'save_path' only names the file."""
+    On the local (stdio) server it is written to 'save_path' on disk
+    (default 'shipper-<id>.pdf'); on the hosted server it is returned inline
+    over the MCP connection (save it from the attached file resource), and
+    'save_path' only names the file. Changes nothing in QC Database; needs
+    only the shippers:read scope."""
     flags = {"include_checklists": include_checklists, "include_comments": include_comments,
              "include_drawings": include_drawings, "include_drawing_qr": include_drawing_qr,
              "include_photos": include_photos}
@@ -5144,11 +5412,11 @@ def create_shipper_type(
     'outgoing_checklist' / 'receiving_checklist' are the checklist items and
     'statuses' the statuses offered for its shippers (empty means draft /
     shipped / received), each as a JSON array of strings or one item per
-    line (or comma separated). Locations are ids from
-    'list_shipper_locations'.
+    line (or comma separated: use the JSON array when an item contains a
+    comma). Locations are ids from 'list_shipper_locations'.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     if not (name or "").strip():
         raise ValueError("Supply a name.")
     payload = _type_payload(name, default_send_location, default_receive_location, default_notes,
@@ -5181,11 +5449,11 @@ def update_shipper_type(
     'outgoing_checklist' / 'receiving_checklist' are the checklist items and
     'statuses' the statuses offered for its shippers (empty means draft /
     shipped / received), each as a JSON array of strings or one item per
-    line (or comma separated). Locations are ids from
-    'list_shipper_locations'.
+    line (or comma separated: use the JSON array when an item contains a
+    comma). Locations are ids from 'list_shipper_locations'.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     payload = _type_payload(name, default_send_location, default_receive_location, default_notes,
                             outgoing_checklist, receiving_checklist, statuses)
     payload.update(_update_payload({}, clear, {
@@ -5202,16 +5470,20 @@ def update_shipper_type(
 @_tool('Delete Shipper Type', destructive=True)
 @_safe
 def delete_shipper_type(type_id: str) -> str:
-    """Delete a shipper type, as on the web settings page. Its shippers keep their
-    data and become typeless (their statuses fall back to draft / shipped /
-    received). This is a real delete, not a soft one: confirm with the user
-    first.
+    """Delete a shipper type, as on the web settings page. This is a SOFT
+    delete: the type leaves 'list_shipper_types' and cannot be given to a new
+    shipper, but the record is kept and shippers that already have it keep it,
+    with its name, checklists and statuses. The API has no restore, so confirm
+    with the user first.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/types/{type_id}/")
-    return f"Shipper type {type_id} deleted."
+    return (
+        f"Shipper type {type_id} deleted (soft-deleted: no longer listed or offered "
+        "for new shippers; shippers that have it keep it)."
+    )
 
 
 @_tool('Create Shipper Location')
@@ -5219,8 +5491,8 @@ def delete_shipper_type(type_id: str) -> str:
 def create_shipper_location(name: str, address: str = "", contact_person: str = "") -> str:
     """Create a shipper location (a shop, site or yard) to send from or receive at.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     if not (name or "").strip():
         raise ValueError("Supply a name.")
     payload = _update_payload({"name": name, "address": address, "contact_person": contact_person}, "", {})
@@ -5236,8 +5508,8 @@ def update_shipper_location(location_id: str, name: str = "", address: str = "",
     """Update a shipper location. Only the fields you supply are changed. To empty
     a field, name it in 'clear': address, contact_person.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     payload = _update_payload({"name": name, "address": address, "contact_person": contact_person},
                               clear, {"address": "", "contact_person": ""})
     if not payload:
@@ -5250,15 +5522,20 @@ def update_shipper_location(location_id: str, name: str = "", address: str = "",
 @_tool('Delete Shipper Location', destructive=True)
 @_safe
 def delete_shipper_location(location_id: str) -> str:
-    """Delete a shipper location, as on the web settings page. Shippers and types
-    that used it keep their data with no location. This is a real delete,
-    not a soft one: confirm with the user first.
+    """Delete a shipper location, as on the web settings page. This is a SOFT
+    delete: the location leaves 'list_shipper_locations' and cannot be given to
+    a shipper any more, but the record is kept and shippers already sent from
+    or received at it keep it. A shipper type that had it as a default location
+    loses that default. The API has no restore, so confirm with the user first.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/locations/{location_id}/")
-    return f"Shipper location {location_id} deleted."
+    return (
+        f"Shipper location {location_id} deleted (soft-deleted: no longer listed; "
+        "shippers that used it keep it, shipper types lose it as a default)."
+    )
 
 
 # --- shipment-builder lookups -----------------------------------------------------
@@ -5319,13 +5596,18 @@ def list_non_drawing_item_suggestions() -> str:
 # ===========================================================================
 # QR codes
 # ===========================================================================
-@_tool('Generate QR Code', structured_output=False)
+@_tool('Generate QR Code', idempotent=True, structured_output=False)
 @_safe
 def generate_qr_code(url: str, save_path: str = "") -> Any:
     """Generate a QR code (and short URL) for an internal QC Database app path,
-    e.g. url='/projects/<id>/'. Only internal app paths are allowed. Returns the
-    short URL. The QR image is saved to 'save_path' on the local server, or (on the
-    hosted server) returned inline over the MCP connection as an image resource."""
+    e.g. url='/projects/<id>/'. Only internal app paths (starting with one '/')
+    are allowed, and you must have access to the project the path points into
+    and to the current project (a new code is filed under it). Asking again
+    for the same path returns the existing code. Returns the token and short
+    URL. The QR image (PNG) is saved to 'save_path' on the local server (it is
+    not saved when 'save_path' is blank), or on the hosted server returned
+    inline over the MCP connection as an image resource. Needs the qr:write
+    scope."""
     proj = client().store.get_active_project() or {}
     payload: dict[str, Any] = {"url": url}
     if proj.get("id"):
@@ -5389,7 +5671,10 @@ def semantic_search(item_type: str, query: str, limit: int = 5) -> str:
     packages still open', or 'MTRs for A106 pipe'. 'item_type' is one of:
     documents, drawings, large_format_drawings, jobs, packages, list_items,
     map_items, form_submissions, notes, shippers. 'limit' is 1-25 (default 5).
-    Each result includes a relevance score (1.0 = closest match)."""
+    Each result is the full record plus a relevance score (1.0 = closest
+    match). When AI is turned off for the workspace the API answers with a
+    plain text match instead, and results carry no score. Needs the read scope
+    of the chosen type."""
     pid = require_project()
     key = item_type.strip().lower()
     path = _SEARCH_TYPES.get(key)
@@ -5414,9 +5699,9 @@ def search_user_manual(query: str, limit: int = 3) -> str:
     MANUAL (the product's help documentation) - use it to answer 'how do I...?'
     and 'what does X do?' questions about using the web app, e.g. 'how do I create
     a test package?', 'how does buying off a map item work?', or 'what is a
-    reference request?'. Returns the most relevant help articles with their full
-    text. This is global product documentation, not your project's data. 'limit'
-    is 1-25 (default 3)."""
+    reference request?'. Returns the most relevant help articles with their
+    text (an article over 8,000 characters is cut there). This is global product
+    documentation, not your project's data. 'limit' is 1-25 (default 3)."""
     limit = max(1, min(int(limit), 25))
     payload = client().get("/api/manual/search/", q=query, limit=limit)
     return _render_manual_search(payload)
@@ -5635,7 +5920,8 @@ def create_training(title: str, scope: str = "tenant", project_id: str = "", ide
     You become its single owner, the only person who can upload versions until
     one passes the security review.
 
-    scope='tenant' (company-wide; CSAs) or 'project' with project_id (Project Admins).
+    scope='tenant' (company-wide; CSAs and Training Authors) or 'project' with
+    project_id (that project's Project Admins and Training Authors, and CSAs).
     Pass idea_brief (markdown: topic, objectives, audience, concept, must-cover
     points) and no bundle to create an IDEA row that a builder can pick up later.
     type is 'game' (scored: leaderboards) or 'presentation' (NOT a
@@ -5665,13 +5951,16 @@ def create_training(title: str, scope: str = "tenant", project_id: str = "", ide
 @_trainings
 def list_trainings(scope: str = "", project_id: str = "", status: str = "", owned_by_me: bool = False) -> str:
     """List Trainings you can see: status (idea, draft, published, delisted,
-    archived), owner, versions and the current policy revision. A training with
-    no reviewed version is listed only for its owner and uploaders. Filter by
-    scope ('tenant' or 'project' + project_id), status, or owned_by_me=True."""
+    archived), owner, type, the published version id and the current policy
+    revision, sorted by title (every page is fetched). The versions themselves
+    are in 'get_training'. A training with no reviewed version is listed only
+    for its owner and uploaders. Filter by scope ('tenant' or 'project' +
+    project_id), status, or owned_by_me=True."""
     params = _training_scope_params(scope, project_id)
-    payload = client().get("/api/trainings/", status=status or None,
-                           owned_by_me="true" if owned_by_me else None, **params)
-    items = payload.get("results", payload) if isinstance(payload, dict) else payload
+    # The API pages this list (25 a page); a tool with no page parameter must
+    # follow 'next' or it silently shows only the first 25.
+    items = client().get_all("/api/trainings/", status=status or None,
+                             owned_by_me="true" if owned_by_me else None, **params)
     return _render_list("Trainings:", items if isinstance(items, list) else [], "No trainings found.")
 
 
@@ -5713,7 +6002,8 @@ def get_training_idea(training_id: str) -> str:
 @_safe
 @_trainings
 def get_training_policy(training_id: str, save_path: str = "") -> Any:
-    """ADMIN-ONLY. Download the Training's policy PDF: the real policy the
+    """ADMIN-ONLY (CSAs and the project's Project Admins; also the PQS builder
+    of an in-progress build). Download the Training's current policy PDF: the real policy the
     training and every graded quiz question must be grounded in (cite sections in
     each question's policyRef). Never copy the PDF into the bundle; learners open
     it from QC Database.
@@ -5765,8 +6055,9 @@ def upload_training_thumbnail(training_id: str, file_path: str = "", remove: boo
     (never SVG), 5 MB at most and at least 320 x 180. QC Database crops it to
     16:9 around the centre and keeps its own 960 x 540 JPEG, so a 1280 x 720
     picture with nothing important at the edges fits best. Uploading again
-    replaces it; pass remove=True (and no file) to take it off. Allowed for the
-    owner, the project's admins and CSAs. The thumbnail is separate from the
+    replaces it (at most 20 changes a day per training); pass remove=True (and
+    no file) to take it off. Allowed for the owner, the project's admins and
+    CSAs; not on an archived training. The thumbnail is separate from the
     bundle: it needs no review and costs nothing.
 
     On the hosted server, 'file_path' is the handle from 'begin_upload'."""
@@ -5793,7 +6084,8 @@ def upload_training_thumbnail(training_id: str, file_path: str = "", remove: boo
 def get_training_authoring_guide(part: str = "quickstart") -> str:
     """Read the spec for building a Training, in parts so you load only what you
     need: quickstart, design, mobile, multiplayer, limits, review, publish. Start
-    with quickstart. There is nothing to install: start from
+    with quickstart. For Training Authors, Project Admins and CSAs. There is
+    nothing to install: start from
     'get_training_template', upload a free private version and play it on a phone;
     only submitting it for review costs $25."""
     payload = client().get("/api/trainings/authoring-guide/", part=part or "quickstart")
@@ -5813,7 +6105,8 @@ def get_training_authoring_guide(part: str = "quickstart") -> str:
 def get_training_template(name: str = "", folder: str = "") -> Any:
     """Get a starting template for a Training bundle, with marked GAME regions to
     fill in. Without 'name' this lists the templates (solo-2d, presentation).
-    Start new trainings from a template, not a blank file.
+    Start new trainings from a template, not a blank file. For Training
+    Authors, Project Admins and CSAs.
 
     On the local server pass 'folder' (a new or empty folder) and the template is
     unpacked there; otherwise the zip is saved as '<name>.zip'. On the hosted
@@ -5848,7 +6141,8 @@ def get_training_template(name: str = "", folder: str = "") -> Any:
 @_safe
 @_trainings
 def download_training_version(training_id: str, version_id: str, folder: str = "") -> Any:
-    """Download every file of a version that PASSED the security review, as a zip:
+    """Download every file of a version that PASSED the security review (with or
+    without warnings), as a zip:
     how a co-developer starts a change. Never start from someone else's
     unreviewed files (they can't be downloaded). Allowed for anyone who may
     upload to the training: the owner, plus CSAs and Project Admins once it has
@@ -5873,7 +6167,9 @@ def validate_training_bundle(training_id: str, folder_path: str = "", files: str
     """FREE quick check of a training bundle's file list and redline.json against
     the upload limits and manifest rules. Sends paths, sizes and hashes - never
     file contents. The full pre-checks (the content scan) run when you upload a
-    private version with 'upload_training_version', which is also free.
+    private version with 'upload_training_version', which is also free. Nothing
+    is stored, but it is for people who may upload to the training and the API
+    asks for the trainings:write scope.
 
     On the local server pass folder_path and the manifest is computed for you.
     Otherwise pass files as a JSON array of {path, size, sha256} and, ideally,
@@ -6004,7 +6300,11 @@ def submit_training_review(training_id: str, version_id: str, confirm_charge: bo
     security review, $25 of AI credits, charged when the review finishes (even if
     it fails). Without confirm_charge=True this only shows the price and checks
     and changes nothing - tell the user the cost and confirm they played this
-    exact version on a real phone before confirming.
+    exact version on a real phone before confirming. Exception: a PQS Training
+    Builder's review on a build-service request is included in the build price,
+    so it is submitted at once, at no charge, with or without confirm_charge.
+    Refused when AI is off for the workspace, its monthly review cap would be
+    passed, or its AI credits are too low.
 
     The review runs on exactly the files that were played. If it passes, the
     version becomes a draft the owner and admins can see; an admin publishes it
@@ -6072,12 +6372,14 @@ def invite_users(project_id: str, people: list[Any], role: str = "viewer", user_
     """ADMIN ONLY (Project Admin of that project, or CSA). Invite people by email
     into a project, through QC Database's normal invite flow and seat rules.
     people: emails, or {email, first_name, last_name}; at most 200. role: viewer
-    (default), inspector, manager (admin: CSAs only). Each person comes back as
+    (default), inspector, manager (admin: CSAs only). user_type_id (optional):
+    the user type given to new accounts. Each person comes back as
     invited (new account; it takes a seat and they get a set-password email),
     added_to_project (existing account), already_member, or error.
 
     Without confirm=True this only PREVIEWS the outcomes and changes nothing:
-    show the user the list and confirm before calling again with confirm=True."""
+    show the user the list and confirm before calling again with confirm=True.
+    Confirmed calls are limited to 30 an hour."""
     body = {"project_id": project_id, "people": _people_list(people), "role": role or "viewer",
             "user_type_id": user_type_id or None, "confirm": bool(confirm)}
     result = client().post("/api/trainings/invites/", json={k: v for k, v in body.items() if v is not None})
@@ -6098,12 +6400,15 @@ def assign_training(training_id: str, assignees: list[Any], project_id: str = ""
     {type: 'project_role', role: admin|manager|inspector|viewer},
     {type: 'project'} (everyone in project_id), {type: 'tenant'} (everyone; CSAs),
     {type: 'crew', crew_id} (everyone on a crew; see list_crews).
-    Project Admins must pass a project_id they administer. due_at: ISO date.
-    valid_for_days: how long a completion counts; recurring=True makes it due
-    again when it expires (needs valid_for_days).
+    Project Admins must pass a project_id they administer. due_at: ISO date or
+    date-time. valid_for_days (1-3650; 0 = none): how long a completion counts;
+    recurring=True makes it due again when it expires (needs valid_for_days).
+    invite_role: the project role given to emails that are invited first
+    (viewer by default, inspector or manager; admin: CSAs only).
 
     Without confirm=True this only PREVIEWS who it reaches and who would be
-    invited, and changes nothing: confirm with the user first."""
+    invited, and changes nothing: confirm with the user first. Confirmed calls
+    are limited to 30 an hour."""
     body: dict[str, Any] = {"assignees": _people_list(assignees), "confirm": bool(confirm),
                             "recurring": bool(recurring), "invite_role": invite_role or "viewer"}
     if project_id:
@@ -6126,7 +6431,9 @@ def list_assignments(training_id: str = "", user_id: str = "", project_id: str =
     assigned and permission-linked trainings, with status (completed, due,
     overdue, expired), due and expiry dates, and gate (ok, grace, blocked) where
     the training is required for a permission. Project Admins must pass a
-    project_id they administer; CSAs may omit it for the whole workspace."""
+    project_id they administer; CSAs may omit it for the whole workspace.
+    training_id and user_id (optional) narrow the rows to one training or one
+    person. This is status per person; it does not list the assignment records."""
     params = {k: v for k, v in {"training_id": training_id, "user_id": user_id,
                                  "project_id": project_id}.items() if v}
     return _pretty(client().get("/api/trainings/assignments/", **params))
@@ -6173,8 +6480,9 @@ def get_training_leaderboard(training_id: str, group_by: str = "user", project_i
     user (default), user_type, project_role (needs project_id for a
     workspace-wide training) or project; those rank groups by the average of
     their players' best scores. project_id narrows it to one project's
-    members; period: all (default), 30d, 90d, 365d. Quiz results never
-    appear on a leaderboard."""
+    members; period: all (default), 30d, 90d, 365d. limit: rows to return
+    (0 = the API default of 50; at most 200). Quiz results never appear on a
+    leaderboard."""
     params: dict[str, Any] = {"group_by": group_by or "user", "period": period or "all"}
     if project_id:
         params["project_id"] = project_id
@@ -6193,7 +6501,8 @@ def get_engagement_report(training_id: str = "", project_id: str = "", group_by:
     Without training_id: every training in scope with totals (a CSA's whole
     workspace or one project; Project Admins must pass a project_id they
     administer). With training_id: that training month by month, or by
-    group_by (user, user_type, project_role, project).
+    group_by (user, user_type, project_role, project); group_by is ignored
+    without training_id.
     Metrics: learners, plays, completions, replays, voluntary_plays (played
     without being assigned), engagement_plays (replays + voluntary first
     plays), time_trained_sec, multiplayer, average_score_improvement,
@@ -6233,7 +6542,8 @@ def start_crew_session(training_id: str, project_id: str = "", notify: bool = Fa
     Hosts: CSAs, Project Admins, Training Authors, and members unless a CSA
     turned that off. project_id: for a workspace training, the project the
     session is for (one you belong to). notify=True also sends that project's
-    members an in-app invite with the code and link.
+    members an in-app invite with the code and link (nothing is sent for a
+    workspace training started without project_id).
 
     Without confirm=True this only PREVIEWS what would happen and changes
     nothing: confirm with the user first (notify reaches a whole project)."""
@@ -6255,7 +6565,9 @@ def list_crew_sessions(status: str = "open", training_id: str = "", limit: int =
     """Crew sessions you host, plus every session in the projects (Project
     Admins) or workspace (CSAs) you administer, newest first: join code,
     status (open / ended / expired), training, host, expiry and join_url.
-    status='all' includes ended and expired sessions."""
+    status: 'open' (default) or 'all', which includes ended and expired
+    sessions. training_id (optional): only that training's sessions. limit:
+    rows to return (0 = the API default of 50; at most 200)."""
     params: dict[str, Any] = {"status": status or "open"}
     if training_id:
         params["training_id"] = training_id
@@ -6331,7 +6643,8 @@ def list_build_requests(status: str = "open") -> str:
     with quote_build_request. For a customer's CSAs and Project Admins: their
     requests and quotes. Requesting a quote, accepting the bid, accepting the
     training and change orders happen on the training page.
-    status='all' includes finished and cancelled requests."""
+    status: 'open' (default: not yet delivered or cancelled) or 'all'. The
+    newest 100 are returned."""
     payload = client().get("/api/trainings/builds/", status=status or "open")
     items = payload.get("results", payload) if isinstance(payload, dict) else payload
     return _render_list("Build requests:", items if isinstance(items, list) else [], "No build requests found.")
@@ -6375,7 +6688,9 @@ def list_crews(project_id: str = "") -> str:
     """ADMIN ONLY. Crews you manage (CSAs: every crew; Project Admins: their
     projects' crews): named groups of people, each with its members. Assign a
     training to one with assign_training and {type: 'crew', crew_id}. Crews
-    are created and edited in the web app (Training Library > Crews)."""
+    are created and edited in the web app (Training Library > Crews).
+    project_id (optional): only that project's crews (for a CSA, the
+    workspace crews too)."""
     payload = client().get("/api/trainings/crews/", **({"project_id": project_id} if project_id else {}))
     items = payload.get("results", payload) if isinstance(payload, dict) else payload
     return _render_list("Crews:", items if isinstance(items, list) else [], "No crews found.")
@@ -6517,7 +6832,9 @@ def get_grid_view_catalog(kind: str = "", parent_type_id: str = "", scope_option
     """What a grid view can load in the current project.
 
     With no arguments: an overview of every dataset kind (map_items,
-    documents, drawings, shippers, ...) with its row count, and the types of
+    documents, drawings, drawing_versions, shippers, pcf_files,
+    pcf_file_revisions, ...; the list returned is the authority, and kinds
+    are added over time) with its row count, and the types of
     each typed kind (a map item type, a document folder, a form, a list) with
     their ids and row counts.
     kind='map_items' (any kind key): that kind in full, every column with its
@@ -6525,8 +6842,8 @@ def get_grid_view_catalog(kind: str = "", parent_type_id: str = "", scope_option
     columns and child tables only.
     scope_options=True: the jobs, packages, line specs and drawings a source
     can be narrowed to (ids and names; long on a large project).
-    A kind you may not load (training records, unless you are a Project Admin
-    or CSA) is not listed.
+    A kind you may not load (trainings and training_status, unless you are a
+    Project Admin or CSA) is not listed.
 
     The API call takes only the project and always returns the whole catalog;
     kind, parent_type_id and scope_options are applied here, to what came
@@ -6628,7 +6945,8 @@ def create_grid_view(name: str, definition: str, description: str = "") -> str:
     The view is private and belongs to the signed-in user; they share it or
     put it in a library in the web app. Every step, and the totals SQL, needs
     an 'explanation'. A name you already use in this project is refused: the
-    error names the existing view, which you should change instead.
+    error names the existing view, which you should change instead. name is
+    at most 120 characters; a description over 500 characters is cut there.
 
     Needs the gridviews:write scope."""
     payload = {"name": name, "description": description, "definition": _definition_arg(definition)}
@@ -6653,7 +6971,9 @@ def update_grid_view(view_id: str, revision: int, definition: str = "", name: st
     (and clears a description that is left out), so when you leave one out
     this tool first reads the stored view and sends its value back unchanged.
     Whether the view is shared, and its place in a library, are never changed
-    here.
+    here. Only the view's owner can change it (a view shared with the project
+    by someone else is refused). name is at most 120 characters; a description
+    over 500 characters is cut there.
 
     Needs the gridviews:write scope (and gridviews:read when something is
     left out)."""
@@ -6843,8 +7163,9 @@ def _forum_paging(page: int, page_size: int) -> dict[str, Any]:
 @_safe
 @_forum
 def list_forum_boards() -> str:
-    """List the community forum boards (id, slug, description, active post count).
-    The forum is shared by every QC Database user across all companies."""
+    """List the community forum boards (id, name, slug, description, active post
+    count). The forum is shared by every QC Database user across all companies.
+    Needs the forum:read scope, as every forum read tool does."""
     return _render_list("Forum boards:", client().get("/api/forum/boards/") or [], "No forum boards.")
 
 
@@ -6856,6 +7177,9 @@ def list_forum_posts(board: str = "", search: str = "", is_question: Optional[bo
     """List active community forum posts, pinned first then newest. Filter by
     board (id or slug, see 'list_forum_boards'), search (matches title or
     content), or is_question (True for questions only, False to exclude them).
+    One page at a time: page starts at 1, page_size is 1-100 (default 25); the
+    answer gives the total and says when there is a next page. Each row has
+    the whole post text but not its replies.
     Search here before posting a question that may already be answered."""
     params = _forum_paging(page, page_size)
     if is_question is not None:
@@ -6891,9 +7215,12 @@ def create_forum_post(board: str, title: str, content: str, is_question: bool = 
                       image_path: str = "") -> str:
     """Publish a new post on a community forum board (id or slug). The forum is
     PUBLIC to every QC Database user at every company, under the user's name, and
-    is marked as posted via MCP. Show the user the exact title and content and
-    get their go-ahead before calling this; never include project, client or
-    tenant details they have not cleared for sharing.
+    is marked as posted via MCP when it goes through the hosted server. Show the
+    user the exact title and content and get their go-ahead before calling this;
+    never include project, client or tenant details they have not cleared for
+    sharing. Posting emails QC Database staff, and an @username in the text
+    sends that user a notification. A post cannot be edited or deleted here.
+    Needs the forum:write scope; a user banned from the forum is refused.
 
     is_question=True lets an answer be accepted later. image_path optionally
     attaches one JPEG, PNG, GIF or WebP image (max 10 MB; on the hosted server,
@@ -6915,11 +7242,17 @@ def create_forum_post(board: str, title: str, content: str, is_question: bool = 
 def reply_to_forum_post(post_id: str, content: str, parent_reply_id: str = "", image_path: str = "") -> str:
     """Reply to a community forum post. The reply is PUBLIC to every QC Database
     user at every company, under the user's name, and is marked as posted via
-    MCP. Show the user the exact text and get their go-ahead before calling this.
+    MCP when it goes through the hosted server. Show the user the exact text and
+    get their go-ahead before calling this. The post's author, the author of the
+    reply being answered, and any @username in the text get a notification. A reply cannot
+    be edited or deleted here. Needs the forum:write scope; a user banned from
+    the forum is refused.
 
-    parent_reply_id answers a specific reply in the thread (see 'get_forum_post').
+    parent_reply_id answers a specific reply in the thread (an id from
+    'get_forum_post'; it must be a reply on this post).
     image_path optionally attaches one JPEG, PNG, GIF or WebP image (max 10 MB; on
-    the hosted server, a handle from 'begin_upload')."""
+    the hosted server, a handle from 'begin_upload'); it is safety-checked and a
+    rejected image fails the whole reply."""
     fields: dict[str, Any] = {"content": content}
     if parent_reply_id:
         fields["parent_reply"] = parent_reply_id
