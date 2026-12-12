@@ -4125,7 +4125,12 @@ def list_photos(object_type: str, object_id: str) -> str:
 def attach_photo(object_type: str, object_id: str, file_path: str, caption: str = "") -> str:
     """Attach a photo to an object. object_type is one of drawing, formsubmission,
     itplineitem, job, listitem, mapitem, package, shipperlineitem (for example
-    object_type='mapitem' with that item's id). Optionally add a caption."""
+    object_type='mapitem' with that item's id). Optionally add a caption.
+
+    'file_path' is one image file (JPEG, PNG, GIF or WebP, up to 10 MB): a local
+    path on the local (stdio) server, or the handle from 'begin_upload' on the
+    hosted server. An object holds at most 100 photos; its first photo becomes
+    its thumbnail. Sends the project's photo-uploaded notification."""
     pid = require_project()
     name, fh, ctype = _open_file(file_path)
     try:
@@ -4173,7 +4178,9 @@ def create_reference_request(
     """Create a reference request (record that a source item still needs proof).
     item_type is map_item, itp_line_item, or list_item. reference_type is 'document'
     (then give document_folder) or 'custom_form' (then give form_schema).
-    Optionally assign it to a project member and add a description."""
+    Optionally assign it to an active project member ('assigned_to' is a user
+    id; the assignee is notified) and add a description (up to 500 characters).
+    document_folder / form_schema are ids."""
     pid = require_project()
     payload: dict[str, Any] = {
         "reference_type": reference_type,
@@ -4199,8 +4206,8 @@ def create_reference_request(
 @_tool('List References', read_only=True)
 @_safe
 def list_references(source_type: str, source_id: str) -> str:
-    """List the references already attached to a source item. source_type is
-    map_item, list_item, or itp_line_item."""
+    """List the references already attached to a source item, newest first.
+    source_type is map_item, list_item, itp_line_item, or drawing."""
     pid = require_project()
     data = client().get_all(f"/api/references/projects/{pid}/{source_type}/{source_id}/")
     return _render_list(f"References on {source_type} {source_id}:", data)
@@ -4224,8 +4231,11 @@ def create_reference(
     attach a supporting document such as an MTR to a drawing). target_type is
     'document' or 'form' (a form submission). status, when given, must be one of:
     pass (the API default), fail, compliant, non-compliant, or pending-review
-    (a human has not yet decided). Creating a matching reference fulfils any open
-    reference request for that item."""
+    (a human has not yet decided). 'note' is optional (up to 255 characters).
+
+    This only creates the link. Unlike linking in the web app, it does NOT mark
+    an open reference request for that item fulfilled: the request stays open
+    (check with 'list_reference_requests')."""
     pid = require_project()
     payload: dict[str, Any] = {"target_type": target_type, "target_id": target_id}
     if status:
@@ -4250,8 +4260,10 @@ def create_reference(
 @_safe
 def turnover_report() -> str:
     """Summarize how close the current project is to a complete turnover package:
-    open vs. fulfilled reference requests (the 'what's missing' list), and ITP
-    line items not yet completed or accepted."""
+    counts of open and fulfilled reference requests (the 'what's missing'
+    list), counts of ITP line items not yet completed and not yet accepted, and
+    the first 15 open requests with their assignee. It looks at nothing else
+    (not map item buy-off, locks or documents). Takes no arguments."""
     pid = require_project()
     c = client()
     truncated = False
@@ -4290,10 +4302,12 @@ def turnover_report() -> str:
                 who = r.get("assigned_to_name") or r.get("assigned_to") or "unassigned"
                 lines.append(f"  - {_name_of(r)} (assignee: {who})")
     if not open_reqs and not itp_incomplete and not itp_unaccepted:
-        lines += ["", "Nothing outstanding here - this scope looks turnover-ready."]
+        lines += ["", "No open reference requests and no ITP line items waiting on "
+                  "completion or acceptance."]
     else:
-        lines += ["", "Use 'list_reference_requests' to see the full punch list and "
-                  "'create_reference' to close items out as you provide evidence."]
+        lines += ["", "Use 'list_reference_requests' to see the full punch list. "
+                  "'create_reference' links evidence to an item; it does not mark an "
+                  "open request fulfilled."]
     return "\n".join(lines)
 
 
@@ -4307,7 +4321,8 @@ def turnover_report() -> str:
 # and receiving notes work on locked shippers. Every step the web app offers is
 # here, with the web app's rules (qcdatabase.ai #124). Writes need the
 # shippers:write scope and the same project write rule as the web app; types
-# and locations need a Project Admin.
+# and locations need a Project Admin. Deleting a type or a location is a soft
+# delete: it leaves the lists, and shippers that have it keep it.
 @_tool('List Shippers', read_only=True)
 @_safe
 def list_shippers(search: str = "", drawing_id: str = "", external_ref: str = "") -> str:
@@ -4373,7 +4388,8 @@ def list_shipper_types() -> str:
     """List the shipper types configured for the current project. A type
     supplies a new shipper's default send / receive locations and notes, its
     checklists, and its allowed statuses ('statuses'). Use a type's id with
-    'create_shipper'. Project Admins manage them with 'create_shipper_type',
+    'create_shipper'. Deleted types are not listed, though shippers that had
+    one keep it. Project Admins manage them with 'create_shipper_type',
     'update_shipper_type' and 'delete_shipper_type'."""
     pid = require_project()
     return _render_list("Shipper types:", client().get_all(f"/api/shippers/projects/{pid}/types/"))
@@ -4384,7 +4400,8 @@ def list_shipper_types() -> str:
 def list_shipper_locations() -> str:
     """List the shipper locations (shops, sites, yards) configured for the
     current project. Use a location's id for a shipper's send_location /
-    receive_location. Project Admins manage them with 'create_shipper_location',
+    receive_location. Deleted locations are not listed, though shippers that
+    used one keep it. Project Admins manage them with 'create_shipper_location',
     'update_shipper_location' and 'delete_shipper_location'."""
     pid = require_project()
     return _render_list("Shipper locations:", client().get_all(f"/api/shippers/projects/{pid}/locations/"))
@@ -4429,10 +4446,11 @@ def create_shipper(
     nothing is created, not even the shipper.
 
     The shipper is created as draft, so it stays editable; use
-    'set_shipper_status' to move it on (which locks it). Needs write access to
-    the project: Project Admins, Managers and Inspectors have it; a Viewer /
-    Field member only if their user type has the Shippers Create permission
-    (plus Shippers Edit when 'line_items' is given)."""
+    'set_shipper_status' to move it on (which locks it). Sends the
+    shipper-created notification. Needs the shippers:write scope and write
+    access to the project: Project Admins, Managers and Inspectors have it; a
+    Viewer / Field member only if their user type has the Shippers Create
+    permission (plus Shippers Edit when 'line_items' is given)."""
     payload: dict[str, Any] = {"shipper_type": shipper_type}
     payload.update(_update_payload(
         {"title": title, "shipment_date": shipment_date, "send_location": send_location,
@@ -4468,7 +4486,8 @@ def update_shipper(
 
     A locked shipper (any status other than draft) cannot be edited: the API
     answers 409 shipper_locked; 'unlock_shipper' puts it back to draft. Use
-    'set_shipper_status' to change the status. Needs write access to the
+    'set_shipper_status' to change the status. Sends the shipper-updated
+    notification. Needs the shippers:write scope and write access to the
     project: Project Admins, Managers and Inspectors have it; a Viewer / Field
     member only if their user type has the Shippers Edit permission."""
     payload = _update_payload(
@@ -4492,16 +4511,16 @@ def set_shipper_status(shipper_id: str, status: str, totp_code: str | None = Non
     of the shipper's available_statuses (see 'get_shipper'; they come from its
     type, or draft / shipped / received when it has none).
 
-    Any status other than draft LOCKS the shipper: its header and line items can
-    no longer be edited or removed. A locked shipper can still move between
+    Any status other than draft LOCKS the shipper: its header and line items
+    can no longer be edited or removed. A locked shipper can still move between
     non-draft statuses. To go back to draft use 'unlock_shipper' (this tool
     refuses 'draft' so an unlock is always explicit). Setting 'received' only
     changes the status; receive the lines with 'receive_shipper_line_item' and
-    tick the checklists with 'confirm_shipper_checklist_item'. Confirm with the
-    user before locking a shipper. Needs write
-    access to the project: Project Admins, Managers and Inspectors have it; a
-    Viewer / Field member only if their user type has the Shippers Edit
-    permission.
+    tick the checklists with 'confirm_shipper_checklist_item'. Sends the
+    shipper-updated notification. Confirm with the user before locking a
+    shipper. Needs the shippers:write scope and write access to the project:
+    Project Admins, Managers and Inspectors have it; a Viewer / Field member
+    only if their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4526,9 +4545,9 @@ def delete_shipper(shipper_id: str, totp_code: str | None = None) -> str:
     app (other members get a 403).
 
     This is a SOFT delete: the shipper and its lines stop appearing, but the
-    records are kept with who deleted them and when. The API refuses (409) a
-    locked shipper (any status other than draft) and a shipper with any received
-    line item. Confirm with the user first.
+    records are kept with who deleted them and when (the API has no restore).
+    The API refuses (409) a locked shipper (any status other than draft) and a
+    shipper with any received line item. Confirm with the user first.
 
     Deleting a shipper that carries checklist confirmations removes those
     sign-offs. If the project requires 2FA for this sign-off, pass the user's
@@ -4562,9 +4581,10 @@ def add_shipper_line_items(shipper_id: str, line_items: str) -> str:
     [{"drawing": "<drawing id>"},
      {"line_item_type": "non_drawing_item", "item_description": "Gasket kit", "quantity": 4}]
 
-    A locked shipper answers 409 shipper_locked. Needs write access to the
-    project: Project Admins, Managers and Inspectors have it; a Viewer / Field
-    member only if their user type has the Shippers Edit permission."""
+    A locked shipper answers 409 shipper_locked. Needs the shippers:write scope
+    and write access to the project: Project Admins, Managers and Inspectors
+    have it; a Viewer / Field member only if their user type has the Shippers
+    Edit permission."""
     items = _shipper_line_items_arg(line_items)
     pid = require_project()
     result = client().post(f"/api/shippers/projects/{pid}/{shipper_id}/line-items/", json=items)
@@ -4589,9 +4609,10 @@ def update_shipper_line_item(
     item needs a description, and its quantity falls back to 1).
 
     The API answers 409 shipper_locked when the shipper is locked and
-    line_item_received when the line was already received. Needs write access to
-    the project: Project Admins, Managers and Inspectors have it; a Viewer /
-    Field member only if their user type has the Shippers Edit permission."""
+    line_item_received when the line was already received. Needs the
+    shippers:write scope and write access to the project: Project Admins,
+    Managers and Inspectors have it; a Viewer / Field member only if their user
+    type has the Shippers Edit permission."""
     payload = _update_payload(
         {"item_description": item_description, "quantity": quantity, "sort_order": sort_order},
         clear,
@@ -4613,9 +4634,10 @@ def remove_shipper_line_item(shipper_id: str, item_id: str) -> str:
     stops appearing but is kept on record with who removed it and when.
 
     The API answers 409 shipper_locked when the shipper is locked and
-    line_item_received when the line was already received. Needs write access to
-    the project: Project Admins, Managers and Inspectors have it; a Viewer /
-    Field member only if their user type has the Shippers Edit permission."""
+    line_item_received when the line was already received. Needs the
+    shippers:write scope and write access to the project: Project Admins,
+    Managers and Inspectors have it; a Viewer / Field member only if their user
+    type has the Shippers Edit permission."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/{shipper_id}/line-items/{item_id}/")
     return (
@@ -4656,9 +4678,9 @@ def unlock_shipper(shipper_id: str, totp_code: str | None = None) -> str:
     Checklist confirmations, received lines and notes are kept. Confirm with
     the user first: a shipped shipper is usually locked on purpose.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission.
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4787,9 +4809,9 @@ def confirm_shipper_checklist_item(
     confirming a different item; read the shipper again. Works on locked
     (shipped) shippers, as in the web app.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission. For several items use
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission. For several items use
     'bulk_confirm_shipper_checklist_items' (one request, one 2FA code).
 
     If the project requires 2FA for this sign-off, pass the user's current
@@ -4814,12 +4836,12 @@ def unconfirm_shipper_checklist_item(
     first confirmation, so edits to the shipper type cannot move a
     confirmation. Pass the item text you read as 'item': if the checklist
     changed since, the API answers 409 checklist_changed instead of
-    confirming a different item; read the shipper again. Works on locked
+    clearing a different item; read the shipper again. Works on locked
     (shipped) shippers, as in the web app.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission. For several items use
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission. For several items use
     'bulk_unconfirm_shipper_checklist_items' (one request, one 2FA code).
 
     If the project requires 2FA for this sign-off, pass the user's current
@@ -4839,9 +4861,9 @@ def bulk_confirm_shipper_checklist_items(
     recording you as the confirmer, like 'confirm_shipper_checklist_item'. Only
     confirm what the user has actually checked; confirm the list with them first.
 
-    'kind' is outgoing or receiving. 'indexes' is comma-separated zero-based
-    positions (or a JSON array) in the shipper's outgoing_checklist_items /
-    receiving_checklist_items (see 'get_shipper'). 'expected_items' optionally
+    'kind' is outgoing or receiving. 'indexes' is up to 500 comma-separated
+    zero-based positions (or a JSON array) in the shipper's
+    outgoing_checklist_items / receiving_checklist_items (see 'get_shipper'). 'expected_items' optionally
     gives, as a JSON array parallel to 'indexes', the item text you read at each
     index: if any differs the API refuses the whole request (409
     checklist_changed). All or nothing: a bad index refuses the whole request.
@@ -4882,9 +4904,9 @@ def receive_shipper_line_item(shipper_id: str, item_id: str, totp_code: str | No
     For several lines use 'bulk_receive_shipper_line_items' (one request, one
     2FA code).
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission.
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4898,11 +4920,13 @@ def receive_shipper_line_item(shipper_id: str, item_id: str, totp_code: str | No
 @_tool('Unreceive Shipper Line Item', destructive=True, idempotent=True)
 @_safe
 def unreceive_shipper_line_item(shipper_id: str, item_id: str, totp_code: str | None = None) -> str:
-    """Undo receiving a line item (clears received_by and received_at).
+    """Undo receiving a line item (clears received_by and received_at), so it
+    can be edited or removed again once the shipper is draft. Works on locked
+    (shipped) shippers. Only on the user's explicit request.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission.
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4975,7 +4999,8 @@ def bulk_unreceive_shipper_line_items(
 ) -> str:
     """Undo receiving several line items of one shipper in one request (clears
     received_by / received_at), like 'unreceive_shipper_line_item'. Only on the
-    user's explicit request. All or nothing.
+    user's explicit request. 'item_ids' is up to 500 comma-separated ids or a
+    JSON array; all or nothing.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -4996,12 +5021,13 @@ def list_shipper_note_categories() -> str:
 def add_shipper_line_item_note(shipper_id: str, item_id: str, category: str, text: str = "") -> str:
     """Add a receiving note to a line item, e.g. category='some_damaged', text='2
     flanges dented'. 'category' is a key from
-    'list_shipper_note_categories'. The note records you and the time. Works
-    on locked (shipped) shippers.
+    'list_shipper_note_categories'. 'text' is optional (up to 2000
+    characters). The note records you and the time. Works on locked (shipped)
+    shippers.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     if not (category or "").strip():
         raise ValueError("Supply a category; 'list_shipper_note_categories' lists them.")
     payload: dict[str, Any] = {"category": category.strip()}
@@ -5018,11 +5044,13 @@ def add_shipper_line_item_note(shipper_id: str, item_id: str, category: str, tex
 @_safe
 def remove_shipper_line_item_note(shipper_id: str, item_id: str, note_id: str) -> str:
     """Remove a receiving note from a line item by its id (the 'id' in the line's
-    'notes', see 'list_shipper_line_items'). Confirm with the user first.
+    'notes', see 'list_shipper_line_items'). The note is removed for good (not
+    a soft delete). Works on locked (shipped) shippers. Confirm with the user
+    first.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/{shipper_id}/line-items/{item_id}/notes/{note_id}/")
     return f"Note {note_id} removed from line item {item_id}."
@@ -5036,9 +5064,9 @@ def reorder_shipper_line_items(shipper_id: str, item_ids: str) -> str:
     separated or a JSON array); the API refuses a partial list. A locked
     shipper answers 409 shipper_locked.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     ids = _ids_arg("item_ids", item_ids)
     pid = require_project()
     result = client().post(
@@ -5056,9 +5084,9 @@ def audit_shipper(shipper_id: str) -> str:
     uses AI and is refused when AI is off for the workspace). The result is
     stored on the shipper (audit_results, audit_run_at) and returned.
 
-    Needs write access to the project: Project Admins, Managers and
-    Inspectors have it; a Viewer / Field member only if their user type has
-    the Shippers Edit permission."""
+    Needs the shippers:write scope and write access to the project: Project
+    Admins, Managers and Inspectors have it; a Viewer / Field member only if
+    their user type has the Shippers Edit permission."""
     pid = require_project()
     result = client().post(f"/api/shippers/projects/{pid}/{shipper_id}/audit/")
     lines = result.get("audit_results", []) if isinstance(result, dict) else []
@@ -5083,9 +5111,11 @@ def export_shipper_pdf(
     its checklists, receiving notes ('include_comments'), drawings, drawing QR
     codes and photos.
 
-    On the local (stdio) server it is written to 'save_path' on disk; on the
-    hosted server it is returned inline over the MCP connection (save it from
-    the attached file resource), and 'save_path' only names the file."""
+    On the local (stdio) server it is written to 'save_path' on disk
+    (default 'shipper-<id>.pdf'); on the hosted server it is returned inline
+    over the MCP connection (save it from the attached file resource), and
+    'save_path' only names the file. Changes nothing in QC Database; needs
+    only the shippers:read scope."""
     flags = {"include_checklists": include_checklists, "include_comments": include_comments,
              "include_drawings": include_drawings, "include_drawing_qr": include_drawing_qr,
              "include_photos": include_photos}
@@ -5144,11 +5174,11 @@ def create_shipper_type(
     'outgoing_checklist' / 'receiving_checklist' are the checklist items and
     'statuses' the statuses offered for its shippers (empty means draft /
     shipped / received), each as a JSON array of strings or one item per
-    line (or comma separated). Locations are ids from
-    'list_shipper_locations'.
+    line (or comma separated: use the JSON array when an item contains a
+    comma). Locations are ids from 'list_shipper_locations'.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     if not (name or "").strip():
         raise ValueError("Supply a name.")
     payload = _type_payload(name, default_send_location, default_receive_location, default_notes,
@@ -5181,11 +5211,11 @@ def update_shipper_type(
     'outgoing_checklist' / 'receiving_checklist' are the checklist items and
     'statuses' the statuses offered for its shippers (empty means draft /
     shipped / received), each as a JSON array of strings or one item per
-    line (or comma separated). Locations are ids from
-    'list_shipper_locations'.
+    line (or comma separated: use the JSON array when an item contains a
+    comma). Locations are ids from 'list_shipper_locations'.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     payload = _type_payload(name, default_send_location, default_receive_location, default_notes,
                             outgoing_checklist, receiving_checklist, statuses)
     payload.update(_update_payload({}, clear, {
@@ -5202,16 +5232,20 @@ def update_shipper_type(
 @_tool('Delete Shipper Type', destructive=True)
 @_safe
 def delete_shipper_type(type_id: str) -> str:
-    """Delete a shipper type, as on the web settings page. Its shippers keep their
-    data and become typeless (their statuses fall back to draft / shipped /
-    received). This is a real delete, not a soft one: confirm with the user
-    first.
+    """Delete a shipper type, as on the web settings page. This is a SOFT
+    delete: the type leaves 'list_shipper_types' and cannot be given to a new
+    shipper, but the record is kept and shippers that already have it keep it,
+    with its name, checklists and statuses. The API has no restore, so confirm
+    with the user first.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/types/{type_id}/")
-    return f"Shipper type {type_id} deleted."
+    return (
+        f"Shipper type {type_id} deleted (soft-deleted: no longer listed or offered "
+        "for new shippers; shippers that have it keep it)."
+    )
 
 
 @_tool('Create Shipper Location')
@@ -5219,8 +5253,8 @@ def delete_shipper_type(type_id: str) -> str:
 def create_shipper_location(name: str, address: str = "", contact_person: str = "") -> str:
     """Create a shipper location (a shop, site or yard) to send from or receive at.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     if not (name or "").strip():
         raise ValueError("Supply a name.")
     payload = _update_payload({"name": name, "address": address, "contact_person": contact_person}, "", {})
@@ -5236,8 +5270,8 @@ def update_shipper_location(location_id: str, name: str = "", address: str = "",
     """Update a shipper location. Only the fields you supply are changed. To empty
     a field, name it in 'clear': address, contact_person.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     payload = _update_payload({"name": name, "address": address, "contact_person": contact_person},
                               clear, {"address": "", "contact_person": ""})
     if not payload:
@@ -5250,15 +5284,20 @@ def update_shipper_location(location_id: str, name: str = "", address: str = "",
 @_tool('Delete Shipper Location', destructive=True)
 @_safe
 def delete_shipper_location(location_id: str) -> str:
-    """Delete a shipper location, as on the web settings page. Shippers and types
-    that used it keep their data with no location. This is a real delete,
-    not a soft one: confirm with the user first.
+    """Delete a shipper location, as on the web settings page. This is a SOFT
+    delete: the location leaves 'list_shipper_locations' and cannot be given to
+    a shipper any more, but the record is kept and shippers already sent from
+    or received at it keep it. A shipper type that had it as a default location
+    loses that default. The API has no restore, so confirm with the user first.
 
-    Project Admins only (superuser, the tenant's CSA, or the project's
-    Admin), as on the web settings page."""
+    Project Admins only (superuser, the tenant's CSA, or the project's Admin),
+    as on the web settings page. Needs the shippers:write scope."""
     pid = require_project()
     client().delete(f"/api/shippers/projects/{pid}/locations/{location_id}/")
-    return f"Shipper location {location_id} deleted."
+    return (
+        f"Shipper location {location_id} deleted (soft-deleted: no longer listed; "
+        "shippers that used it keep it, shipper types lose it as a default)."
+    )
 
 
 # --- shipment-builder lookups -----------------------------------------------------
@@ -5319,13 +5358,18 @@ def list_non_drawing_item_suggestions() -> str:
 # ===========================================================================
 # QR codes
 # ===========================================================================
-@_tool('Generate QR Code', structured_output=False)
+@_tool('Generate QR Code', idempotent=True, structured_output=False)
 @_safe
 def generate_qr_code(url: str, save_path: str = "") -> Any:
     """Generate a QR code (and short URL) for an internal QC Database app path,
-    e.g. url='/projects/<id>/'. Only internal app paths are allowed. Returns the
-    short URL. The QR image is saved to 'save_path' on the local server, or (on the
-    hosted server) returned inline over the MCP connection as an image resource."""
+    e.g. url='/projects/<id>/'. Only internal app paths (starting with one '/')
+    are allowed, and you must have access to the project the path points into
+    and to the current project (a new code is filed under it). Asking again
+    for the same path returns the existing code. Returns the token and short
+    URL. The QR image (PNG) is saved to 'save_path' on the local server (it is
+    not saved when 'save_path' is blank), or on the hosted server returned
+    inline over the MCP connection as an image resource. Needs the qr:write
+    scope."""
     proj = client().store.get_active_project() or {}
     payload: dict[str, Any] = {"url": url}
     if proj.get("id"):
@@ -5389,7 +5433,10 @@ def semantic_search(item_type: str, query: str, limit: int = 5) -> str:
     packages still open', or 'MTRs for A106 pipe'. 'item_type' is one of:
     documents, drawings, large_format_drawings, jobs, packages, list_items,
     map_items, form_submissions, notes, shippers. 'limit' is 1-25 (default 5).
-    Each result includes a relevance score (1.0 = closest match)."""
+    Each result is the full record plus a relevance score (1.0 = closest
+    match). When AI is turned off for the workspace the API answers with a
+    plain text match instead, and results carry no score. Needs the read scope
+    of the chosen type."""
     pid = require_project()
     key = item_type.strip().lower()
     path = _SEARCH_TYPES.get(key)
@@ -5414,9 +5461,9 @@ def search_user_manual(query: str, limit: int = 3) -> str:
     MANUAL (the product's help documentation) - use it to answer 'how do I...?'
     and 'what does X do?' questions about using the web app, e.g. 'how do I create
     a test package?', 'how does buying off a map item work?', or 'what is a
-    reference request?'. Returns the most relevant help articles with their full
-    text. This is global product documentation, not your project's data. 'limit'
-    is 1-25 (default 3)."""
+    reference request?'. Returns the most relevant help articles with their
+    text (an article over 8,000 characters is cut there). This is global product
+    documentation, not your project's data. 'limit' is 1-25 (default 3)."""
     limit = max(1, min(int(limit), 25))
     payload = client().get("/api/manual/search/", q=query, limit=limit)
     return _render_manual_search(payload)
