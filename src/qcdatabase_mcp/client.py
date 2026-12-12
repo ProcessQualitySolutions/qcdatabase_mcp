@@ -312,6 +312,14 @@ class QCClient:
         # Expose the HTTP status so callers can react to specific codes (e.g. a
         # download falling back from the base64 route to the raw export on 413).
         exc.status_code = code  # type: ignore[attr-defined]
+        # The parsed error body, for a tool that knows what an endpoint's extra
+        # keys mean (the original-file download names a parent drawing or the
+        # versions that exist). Never shown as-is.
+        try:
+            parsed = resp.json()
+        except ValueError:
+            parsed = None
+        exc.body = parsed if isinstance(parsed, dict) else {}  # type: ignore[attr-defined]
         # For a 403 caused by a missing OAuth scope: the scope QC Database named
         # ("" when it named none). None for every other error.
         exc.missing_scope = missing_scope  # type: ignore[attr-defined]

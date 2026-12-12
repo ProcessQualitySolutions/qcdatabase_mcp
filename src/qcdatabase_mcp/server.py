@@ -2679,6 +2679,27 @@ def _download_original(path: str, what: str, save_path: str, fallback_name: str,
                 f"{exc}\n\nThe original file is over the API's inline download size cap, "
                 "and the API has no other route for it. Download it in the web app."
             ) from exc
+        if getattr(exc, "status_code", None) == 404:
+            body = getattr(exc, "body", None) or {}
+            parent = body.get("parent_drawing")
+            versions = body.get("available_versions")
+            if parent:
+                # One sheet of a multi-page upload has no PDF of its own.
+                raise APIError(
+                    f"This {what} is one sheet of a multi-page upload and has no file of "
+                    f"its own: {body.get('error') or 'the uploaded PDF is kept on its parent'}. "
+                    f"Call this tool with the parent's id, {parent}, to get the whole PDF "
+                    "as uploaded."
+                ) from exc
+            if isinstance(versions, list):
+                with_pdf = [str(v.get("version_number")) for v in versions
+                            if isinstance(v, dict) and v.get("has_pdf")]
+                raise APIError(
+                    f"{body.get('error') or f'Version {version} has no stored PDF.'} "
+                    + (f"Versions with a PDF: {', '.join(with_pdf)}." if with_pdf
+                       else "No earlier version of it has a stored PDF.")
+                    + " Leave version at 0 for the current file."
+                ) from exc
         raise
     name = env["filename"]
     # An API without variant=original ignores it and renders the clean PDF,

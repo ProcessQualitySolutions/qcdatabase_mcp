@@ -666,3 +666,32 @@ def test_docs_list_the_new_tools_and_scopes():
     # The spec's scope list is the one the server asks for.
     block = spec.split("The reference \"daily-driver\" client requests:")[1].split("```")[1]
     assert set(block.split()) == set(DEFAULT_SCOPES.split())
+
+
+def test_original_of_a_split_sheet_points_at_the_parent(calls, tmp_path):
+    route = f"/api/drawings/projects/{P}/drawing/w1/download/"
+    calls.responses[("GET", route)] = httpx.Response(
+        404, json={"error": "This sheet has no PDF of its own.", "parent_drawing": "parent-9"})
+    with pytest.raises(ToolError, match="parent-9") as err:
+        server.download_drawing_original("w1", save_path=str(tmp_path / "x.pdf"))
+    assert "multi-page upload" in str(err.value)
+    assert not (tmp_path / "x.pdf").exists()
+
+
+def test_original_of_a_version_without_a_pdf_lists_the_versions_that_have_one(calls, tmp_path):
+    route = f"/api/drawings/projects/{P}/large-format/lf1/download/"
+    calls.responses[("GET", route)] = httpx.Response(404, json={
+        "error": "Version 5 not found.",
+        "available_versions": [{"version_number": 1, "has_pdf": True},
+                               {"version_number": 2, "has_pdf": False},
+                               {"version_number": 3, "has_pdf": True}]})
+    with pytest.raises(ToolError, match=r"Versions with a PDF: 1, 3\.") as err:
+        server.download_large_format_drawing_original("lf1", save_path=str(tmp_path / "x.pdf"), version=5)
+    assert "Version 5 not found." in str(err.value)
+
+
+def test_a_plain_404_on_an_original_keeps_the_client_message(calls, tmp_path):
+    route = f"/api/drawings/projects/{P}/drawing/w1/download/"
+    calls.responses[("GET", route)] = httpx.Response(404, json={"detail": "Not found."})
+    with pytest.raises(ToolError, match=r"Not found \(404\)"):
+        server.download_drawing_original("w1", save_path=str(tmp_path / "x.pdf"))
