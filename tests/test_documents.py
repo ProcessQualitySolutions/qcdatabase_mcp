@@ -55,6 +55,7 @@ def _local_mode(monkeypatch):
 def test_get_document_surfaces_extracted_data(monkeypatch):
     doc = {
         "id": "doc-1",
+        "project": "proj-1",
         "title": "MTR 12345",
         "status": "processed",
         "file": "https://files.example/doc-1.pdf",
@@ -70,6 +71,8 @@ def test_get_document_surfaces_extracted_data(monkeypatch):
     seen = {}
 
     class Fake:
+        store = _Store()
+
         def get(self, path):
             seen["path"] = path
             return doc
@@ -96,6 +99,13 @@ def test_set_document_extracted_data_posts_payload_and_echoes(monkeypatch):
     saved = {"id": "doc-1", "extracted_data": {"heat_number": "H-8842"}}
 
     class Fake:
+        store = _Store()
+
+        def get(self, path):
+            # The tool first checks the document is in the active project.
+            seen["get"] = path
+            return {"id": "doc-1", "project": "proj-1"}
+
         def post(self, path, json=None):
             seen["path"] = path
             seen["json"] = json
@@ -104,6 +114,7 @@ def test_set_document_extracted_data_posts_payload_and_echoes(monkeypatch):
     monkeypatch.setattr(server, "client", lambda: Fake())
     out = _tool("set_document_extracted_data")("doc-1", '{"heat_number": "H-8842"}')
 
+    assert seen["get"] == "/api/documents/doc-1/"
     assert seen["path"] == "/api/documents/doc-1/extracted-data/"
     # The tool wraps the caller's JSON string in the documented envelope.
     assert seen["json"] == {"extracted_data": {"heat_number": "H-8842"}}

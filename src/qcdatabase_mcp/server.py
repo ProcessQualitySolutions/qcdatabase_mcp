@@ -40,7 +40,7 @@ from mcp.types import BlobResourceContents, EmbeddedResource, TextContent, ToolA
 from . import BASE_URL
 from . import zipmap as zm
 from .auth import AuthError, login as run_login
-from .client import APIError, QCClient
+from .client import APIError, QCClient, clean_totp_code
 from .config import SessionChangedError, config_dir
 from . import hosted
 
@@ -130,7 +130,11 @@ _SIGNOFF_2FA_SENTENCE = (
 
 def _totp(totp_code: str | None) -> dict[str, str]:
     """``totp_code`` as a client keyword only when one was given (the client
-    sends it as the X-TOTP-Code header; a blank argument sends nothing)."""
+    sends it as the X-TOTP-Code header; a blank argument sends nothing).
+
+    A malformed code is refused here (the client refuses it too), so a tool
+    that first reads the record can call this before any request is made."""
+    clean_totp_code(totp_code)
     return {"totp_code": totp_code} if totp_code and str(totp_code).strip() else {}
 
 
@@ -213,6 +217,41 @@ def require_project() -> str:
     return proj["id"]
 
 
+def _project_of(record: Any) -> str:
+    """The project id an API record carries ("" when it carries none)."""
+    project = record.get("project") if isinstance(record, dict) else None
+    if isinstance(project, dict):
+        project = project.get("id")
+    return str(project) if project else ""
+
+
+def _check_in_project(label: str, record_id: str, record: Any, pid: str) -> Any:
+    """Refuse a record that is not in the active project.
+
+    Endpoints such as /api/jobs/{id}/ carry no project in their path, so the
+    API answers for any project the user belongs to. Tools work in the project
+    'set_project' chose and nowhere else (owner decision, Dec 2026)."""
+    project = _project_of(record)
+    if not project:
+        raise ValueError(
+            f"{label} {record_id} has no project in its API record, so it is not a "
+            f"record of the active project {pid}; refusing."
+        )
+    if project.lower() != str(pid).lower():
+        raise ValueError(
+            f"{label} {record_id} belongs to project {project}, not the active project "
+            f"{pid}. Call 'set_project' for that project first, then try again."
+        )
+    return record
+
+
+def _fetch_in_project(label: str, record_id: str, path: str) -> tuple[str, Any]:
+    """GET the record at 'path' and refuse it unless it is in the active
+    project. Returns (active project id, record)."""
+    pid = require_project()
+    return pid, _check_in_project(label, record_id, client().get(path), pid)
+
+
 _NAME_KEYS = (
     "label", "name", "title", "drawing_number", "activity_description",
     "content", "description", "code", "item_name", "shipper_number",
@@ -288,6 +327,12 @@ def _list_page(path: str, page: int, **params: Any) -> tuple[list[Any], int | No
         items = []
     start = (page - 1) * _LIST_PAGE_SIZE
     return items[start:start + _LIST_PAGE_SIZE], len(items), start + _LIST_PAGE_SIZE < len(items)
+
+
+def _history_page(path: str, page: int, page_size: int) -> str:
+    """One page of a record's change history (see 'get_document_history')."""
+    page_size = max(1, min(int(page_size or 25), 200))
+    return _pretty(client().get(path, page=max(1, int(page or 1)), page_size=page_size))
 
 
 def _compact_row(index: int, item: Any, keys: tuple[str, ...]) -> str:
@@ -547,14 +592,17 @@ def _update_payload(fields: dict[str, Any], clear: str, clearable: dict[str, Any
     return payload
 
 
-def _merged_metadata(path: str, raw: str) -> dict[str, Any]:
+def _merged_metadata(path: str, raw: str, record: Any = None) -> dict[str, Any]:
     """The record at 'path' with the JSON object 'raw' merged into its current
     metadata: supplied keys overwrite, a key set to null is removed, untouched
-    keys are kept. Sending only the new keys could replace the stored object."""
+    keys are kept. Sending only the new keys could replace the stored object.
+    Pass 'record' when the caller has already fetched it."""
     changes = _parse_json_arg("metadata", raw)
     if not isinstance(changes, dict):
         raise ValueError("'metadata' must be a JSON object, e.g. {\"area\": \"North\"}.")
-    merged = dict(client().get(path).get("metadata") or {})
+    if record is None:
+        record = client().get(path)
+    merged = dict((record.get("metadata") if isinstance(record, dict) else None) or {})
     for key, value in changes.items():
         if value is None:
             merged.pop(key, None)
@@ -1130,6 +1178,20 @@ def list_list_items(list_id: str) -> str:
     return _render_list_items(payload)
 
 
+@_tool('Get List Item History', read_only=True)
+@_safe
+def get_list_item_history(item_id: str, page: int = 1, page_size: int = 25) -> str:
+    """Get the change history of one controlled-vocabulary list entry of the
+    active project, newest first: each entry has the action, source (web, API,
+    AI...), who made it, when, and changed_fields (a diff against the previous
+    entry); 'snapshot' holds the full record state after that change. 'item_id'
+    is the list item's id (from 'list_list_items'). Pages hold up to 200
+    entries ('page_size', default 25; 'page' starts at 1); 'count' and 'next'
+    tell you whether there are more pages. Read only."""
+    pid = require_project()
+    return _history_page(f"/api/lists/projects/{pid}/items/{item_id}/history/", page, page_size)
+
+
 @_tool('Create List Item')
 @_safe
 def create_list_item(list_id: str, name: str, status: str = "", data: str = "") -> str:
@@ -1387,7 +1449,8 @@ def update_job(
     (supplied keys overwrite, a key set to null is removed, others are kept).
     To empty a field, name it in 'clear' (comma separated): description,
     po_number, wo_number, start_date, due_date, assigned_to. assigned_to is the
-    user id of a project member. Needs project admin rights."""
+    user id of a project member. Needs project admin rights. The job must be
+    in the active project."""
     path = f"/api/jobs/{job_id}/"
     payload = _update_payload(
         {"name": name, "code": code, "description": description, "status": status,
@@ -1397,12 +1460,24 @@ def update_job(
         {"description": "", "po_number": "", "wo_number": "",
          "start_date": None, "due_date": None, "assigned_to": None},
     )
-    if metadata:
-        payload["metadata"] = _merged_metadata(path, metadata)
-    if not payload:
+    if not payload and not metadata:
         return "Nothing to update. Supply at least one field to change (or name fields in 'clear')."
+    _pid, current = _fetch_in_project("Job", job_id, path)
+    if metadata:
+        payload["metadata"] = _merged_metadata(path, metadata, current)
     result = client().patch(f"/api/jobs/{job_id}/", json=payload)
     return f"Job {job_id} updated.\n\n{_pretty(result)}"
+
+
+@_tool('Get Job', read_only=True)
+@_safe
+def get_job(job_id: str) -> str:
+    """Get one job's (work order's) full record: name, code, description,
+    status, priority, assignee, PO and WO numbers, start and due dates,
+    metadata and its link in the web app. 'job_id' is a job id from
+    'list_jobs'; the job must be in the active project. Read only."""
+    _pid, record = _fetch_in_project("Job", job_id, f"/api/jobs/{job_id}/")
+    return _pretty(record)
 
 
 # ===========================================================================
@@ -1413,9 +1488,7 @@ def update_job(
 def list_packages(job: str = "", status: str = "", package_type: str = "", search: str = "") -> str:
     """List the test packages in the current project. Optionally filter by job id,
     status (draft/open/in_progress/testing/completed/rejected), package_type
-    (a type code: by default hydro_test/pneumatic_test/weld_map/nde/pwht/
-    insulation/painting/turnover/custom, but an organization can define its own
-    codes instead - read them off existing packages), or a search term (matched
+    (a type code from 'list_package_types'), or a search term (matched
     against name and code). Archived packages are not listed."""
     pid = require_project()
     data = client().get_all(
@@ -1486,11 +1559,11 @@ def create_package(
     (a JSON object), and the PCF isometric north settings:
     pcf_north_indicator_on and pcf_north_axis (Y/X/Y-decreasing/X-decreasing).
 
-    'package_type' is a type code. The built-in codes are hydro_test/
-    pneumatic_test/weld_map/nde/pwht/insulation/painting/turnover/custom, but an
-    organization can replace them with its own; the API stores whatever code
-    you send without checking it, so copy the code from an existing package
-    ('list_packages') rather than inventing one.
+    'package_type' is a type code from 'list_package_types' (the organization's
+    own list, or the built-in codes when it has none). An unknown or inactive
+    code is refused, and the error names the valid codes. (A QC Database that
+    does not check the code yet stores whatever you send, so always take it
+    from 'list_package_types'.)
 
     'test_pressure' is a bare NUMBER with no units (e.g. 150 or 150.5; at most
     8 digits and 2 decimals). The API stores only the number and records no
@@ -1531,10 +1604,10 @@ def update_package(
 ) -> str:
     """Update a test package. Only the fields you supply are changed; blank
     arguments are left alone. status is draft/open/in_progress/testing/
-    completed/rejected; package_type is a type code (built in: hydro_test/
-    pneumatic_test/weld_map/nde/pwht/insulation/painting/turnover/custom, or
-    the organization's own codes - it is stored unchecked, so copy one from an
-    existing package); pcf_north_axis is Y/X/Y-decreasing/X-decreasing.
+    completed/rejected; package_type is a type code from 'list_package_types'
+    (an unknown or inactive code is refused; a package keeps a type that was
+    removed later as long as you do not change it); pcf_north_axis is
+    Y/X/Y-decreasing/X-decreasing. The package must be in the active project.
     assigned_to is the user id of a project member. Changing the status or the
     assignee sends a notification.
     'metadata' is a JSON object merged into the package's existing metadata
@@ -1558,12 +1631,67 @@ def update_package(
         {"description": "", "test_pressure": None, "test_medium": "", "line_spec": None,
          "assigned_to": None, "pcf_north_indicator_on": None, "pcf_north_axis": None},
     )
-    if metadata:
-        payload["metadata"] = _merged_metadata(path, metadata)
-    if not payload:
+    if not payload and not metadata:
         return "Nothing to update. Supply at least one field to change (or name fields in 'clear')."
+    _pid, current = _fetch_in_project("Package", package_id, path)
+    if metadata:
+        payload["metadata"] = _merged_metadata(path, metadata, current)
     result = client().patch(f"/api/packages/{package_id}/", json=payload)
     return f"Package {package_id} updated.\n\n{_pretty(result)}"
+
+
+@_tool('Get Package', read_only=True)
+@_safe
+def get_package(package_id: str) -> str:
+    """Get one test package's full record: name, code, description, job,
+    package type, status, test pressure and medium, line specification,
+    assignee, metadata, the PCF north settings and its link in the web app.
+    'package_id' is a package id from 'list_packages'; the package must be in
+    the active project. Read only."""
+    _pid, record = _fetch_in_project("Package", package_id, f"/api/packages/{package_id}/")
+    return _pretty(record)
+
+
+_BUILTIN_PACKAGE_TYPES = ("hydro_test/pneumatic_test/weld_map/nde/pwht/insulation/"
+                          "painting/turnover/custom")
+
+
+@_tool('List Package Types', read_only=True)
+@_safe
+def list_package_types() -> str:
+    """List the package types of your organization: each one's code (the value
+    'create_package' / 'update_package' / 'list_packages' take as
+    package_type), label, sort order and whether it is active. The list is the
+    organization's own when it has defined one, otherwise the built-in
+    defaults; the reply says which. Inactive types are listed and marked: a
+    package cannot be given an inactive type. The same for every project.
+    Takes no arguments. Read only; needs the packages:read scope. Package types
+    are managed in the web app."""
+    try:
+        payload = client().get("/api/packages/package-types/")
+    except APIError as exc:
+        if getattr(exc, "status_code", None) in (404, 405):
+            raise APIError(
+                "This QC Database does not list package types yet (the API change is "
+                "not deployed). Read the codes in use off existing packages with "
+                f"'list_packages'; the built-in codes are {_BUILTIN_PACKAGE_TYPES}."
+            ) from exc
+        raise
+    types = payload.get("package_types") if isinstance(payload, dict) else None
+    if not isinstance(types, list):
+        return _pretty(payload)
+    source = ("the organization's own list" if payload.get("is_custom")
+              else "the built-in defaults")
+    if not types:
+        return f"Package types ({source}):\nNone defined."
+    lines = [f"Package types ({source}; {len(types)} found):", ""]
+    for i, t in enumerate(types, 1):
+        if not isinstance(t, dict):
+            lines.append(f"{i}. {_fmt_value(t)}")
+            continue
+        state = "" if t.get("is_active", True) else "  [INACTIVE - cannot be used]"
+        lines.append(f"{i}. {t.get('code')} - {t.get('label')} (sort order {t.get('sort_order')}){state}")
+    return "\n".join(lines)
 
 
 # ===========================================================================
@@ -1576,12 +1704,27 @@ def list_line_specs(status: str = "", search: str = "") -> str:
     project. Optionally filter by status (active/archived) or a search term
     (matched against the name). Each row has the id, name, status and the counts
     of attached documents and of packages using it; the requirements text and
-    the attached document ids are NOT included, and no tool reads them."""
+    the attached document ids are NOT included - read them with
+    'get_line_spec'."""
     pid = require_project()
     data = client().get_all(
         "/api/line-specs/", project=pid, status=status or None, search=search or None
     )
     return _render_list("Line specifications:", data)
+
+
+@_tool('Get Line Spec', read_only=True)
+@_safe
+def get_line_spec(line_spec_id: str) -> str:
+    """Get one line specification's full record: name, status, the whole
+    requirements text, 'documents' (the ids of the attached documents; read
+    one with 'get_document') and the count of attached documents that are not
+    deleted. 'line_spec_id' is an id from 'list_line_specs'; the line
+    specification must be in the active project. Read only."""
+    _pid, record = _fetch_in_project(
+        "Line specification", line_spec_id, f"/api/line-specs/{line_spec_id}/")
+    # The requirements text is the point of this tool: never cut it at 600 characters.
+    return _pretty(record, full_keys=frozenset({"requirements", "documents"}))
 
 
 @_tool('Create Line Spec')
@@ -1606,7 +1749,8 @@ def update_line_spec(line_spec_id: str, name: str = "", requirements: str = "",
                      status: str = "", clear: str = "") -> str:
     """Update a line specification. Only the fields you supply are changed;
     blank arguments are left alone. status is active/archived. To empty the
-    requirements text, pass clear='requirements'. Needs project admin rights."""
+    requirements text, pass clear='requirements'. Needs project admin rights.
+    The line specification must be in the active project."""
     payload = _update_payload(
         {"name": name, "requirements": requirements, "status": status},
         clear,
@@ -1614,6 +1758,7 @@ def update_line_spec(line_spec_id: str, name: str = "", requirements: str = "",
     )
     if not payload:
         return "Nothing to update. Supply at least one field to change (or name fields in 'clear')."
+    _fetch_in_project("Line specification", line_spec_id, f"/api/line-specs/{line_spec_id}/")
     result = client().patch(f"/api/line-specs/{line_spec_id}/", json=payload)
     return f"Line specification {line_spec_id} updated.\n\n{_pretty(result)}"
 
@@ -1628,6 +1773,7 @@ def attach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
     The count reported is the documents of this project among the ids, already
     attached ones included. Needs project admin rights."""
     ids = _document_ids_arg(document_ids)
+    _fetch_in_project("Line specification", line_spec_id, f"/api/line-specs/{line_spec_id}/")
     result = client().post(f"/api/line-specs/{line_spec_id}/attach-documents/",
                            json={"document_ids": ids})
     count = result.get("attached") if isinstance(result, dict) else None
@@ -1642,6 +1788,7 @@ def detach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
     most 200 per call); ids that are not attached are ignored. Needs project
     admin rights."""
     ids = _document_ids_arg(document_ids)
+    _fetch_in_project("Line specification", line_spec_id, f"/api/line-specs/{line_spec_id}/")
     result = client().post(f"/api/line-specs/{line_spec_id}/detach-documents/",
                            json={"document_ids": ids})
     count = result.get("detached") if isinstance(result, dict) else None
@@ -1659,6 +1806,7 @@ def generate_line_spec_requirements(line_spec_id: str) -> str:
     is recorded as AI usage for the organization. Fails when no attached
     document has extracted data, or when AI is off for the organization. Needs
     project admin rights."""
+    _fetch_in_project("Line specification", line_spec_id, f"/api/line-specs/{line_spec_id}/")
     result = client().post(f"/api/line-specs/{line_spec_id}/generate-requirements/")
     text = result.get("requirements") if isinstance(result, dict) else None
     if not text:
@@ -1794,8 +1942,80 @@ def get_document(document_id: str) -> str:
     """Get one document's full record: title, status, folder, file name, size,
     type and checksum, job / package links, report date, tags, metadata, and
     its extracted data (AI-extracted or submitted). A deleted (archived)
-    document is not found here until it is restored."""
-    return _pretty(client().get(f"/api/documents/{document_id}/"))
+    document is not found here until it is restored. The document must be in
+    the active project."""
+    _pid, record = _fetch_in_project("Document", document_id, f"/api/documents/{document_id}/")
+    return _pretty(record)
+
+
+def _tags_arg(raw: str) -> list[str]:
+    """Tags as a list: a JSON array, or comma-separated text."""
+    text = (raw or "").strip()
+    if text.startswith("["):
+        parsed = _parse_json_arg("tags", text)
+        if not isinstance(parsed, list) or any(isinstance(t, (dict, list)) for t in parsed):
+            raise ValueError("'tags' must be a JSON array of text values, or comma-separated text.")
+        parts = [str(t).strip() for t in parsed]
+    else:
+        parts = [t.strip() for t in text.split(",")]
+    return list(dict.fromkeys(t for t in parts if t))
+
+
+@_tool('Update Document', destructive=True)
+@_safe
+def update_document(
+    document_id: str,
+    title: str = "",
+    file_name: str = "",
+    job: str = "",
+    package: str = "",
+    report_date: str = "",
+    tags: str = "",
+    metadata: str = "",
+    clear: str = "",
+) -> str:
+    """Update the record of one document in the active project (not its file).
+    'document_id' is its id from 'list_documents'. Only the fields you supply are changed; blank arguments are left alone.
+    Returns the updated record, and the change is added to the document's
+    history ('get_document_history').
+
+    - title, file_name: text, up to 255 characters each (file_name is the name
+      shown and used for downloads; the stored file is not touched).
+    - job, package: a job id / package id of the same project to link the
+      document to.
+    - report_date: YYYY-MM-DD.
+    - tags: comma-separated tags or a JSON array. It REPLACES the document's
+      whole tag list - include the tags you want kept (see 'get_document').
+    - metadata: a JSON object merged into the existing metadata (supplied keys
+      overwrite, a key set to null is removed, others are kept).
+    - clear: comma-separated fields to empty: job, package, report_date, tags,
+      metadata.
+
+    The API does not let this change the folder (document type), the project,
+    the status or the extracted data: use 'set_document_extracted_data' for
+    the data and 'upload_document_version' for a new file; refiling into
+    another folder is done in the web app. Needs project membership; a Viewer /
+    Field member also needs the Edit permission on the document's folder."""
+    path = f"/api/documents/{document_id}/"
+    payload = _update_payload(
+        {"title": title, "file_name": file_name, "job": job, "package": package,
+         "report_date": report_date},
+        clear,
+        {"job": None, "package": None, "report_date": None, "tags": [], "metadata": {}},
+    )
+    if tags and tags.strip():
+        if "tags" in payload:
+            raise ValueError("'tags' was both given a value and listed in 'clear'.")
+        payload["tags"] = _tags_arg(tags)
+    if metadata and "metadata" in payload:
+        raise ValueError("'metadata' was both given a value and listed in 'clear'.")
+    if not payload and not metadata:
+        return "Nothing to update. Supply at least one field to change (or name fields in 'clear')."
+    _pid, current = _fetch_in_project("Document", document_id, path)
+    if metadata:
+        payload["metadata"] = _merged_metadata(path, metadata, current)
+    result = client().patch(f"/api/documents/{document_id}/", json=payload)
+    return f"Document {document_id} updated.\n\n{_pretty(result)}"
 
 
 @_tool('Set Document Extracted Data', destructive=True, idempotent=True)
@@ -1820,6 +2040,8 @@ def set_document_extracted_data(
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
     payload = {"extracted_data": _parse_json_arg("extracted_data", extracted_data)}
+    _totp(totp_code)  # a malformed code is refused before any request
+    _fetch_in_project("Document", document_id, f"/api/documents/{document_id}/")
     result = client().post(
         f"/api/documents/{document_id}/extracted-data/", json=payload, **_totp(totp_code)
     )
@@ -1866,9 +2088,11 @@ def upload_document_version(
 @_tool('Download Document', structured_output=False)
 @_safe
 def download_document(document_id: str, save_path: str = "", as_link: bool = False) -> Any:
-    """Download (export) a document's original uploaded file. This is the
-    document export: it uses the API's download endpoint and falls back to its
-    /export/ endpoint for files too large for the download envelope.
+    """Download (export) a document's stored file exactly as it was uploaded:
+    the same bytes, never re-rendered or converted (the current version; an
+    earlier version is not available here). This is the document export: it
+    uses the API's download endpoint and falls back to its /export/ endpoint
+    for files too large for the download envelope.
 
     On the local (stdio) server it is written to 'save_path' on your disk. On the
     hosted server it is returned to you inline over the MCP connection (save it
@@ -1919,6 +2143,8 @@ def delete_document(document_id: str, totp_code: str | None = None) -> str:
     Deleting a document whose extracted data a person has audited removes that
     sign-off from the live project. If the project requires 2FA for this sign-off, pass the
     user's current authenticator code as totp_code (ask the user for it; one code per call)."""
+    _totp(totp_code)  # a malformed code is refused before any request
+    _fetch_in_project("Document", document_id, f"/api/documents/{document_id}/")
     client().delete(f"/api/documents/{document_id}/", **_totp(totp_code))
     return (
         f"Document {document_id} deleted (archived: hidden from lists, kept on record; "
@@ -1967,11 +2193,25 @@ def list_deleted_documents() -> str:
 @_tool('Restore Document', idempotent=True)
 @_safe
 def restore_document(document_id: str) -> str:
-    """Restore one deleted (archived) document to its original project and
+    """Restore one deleted (archived) document of the active project to its
     folder, with its file, versions and extracted data. Needs project
     membership; a Viewer / Field member also needs the Delete permission on the
     document's folder (restoring undoes a delete)."""
-    result = client().post(f"/api/documents/{document_id}/restore/")
+    # A deleted document cannot be read by id, so the single-record route
+    # could not be checked against the active project. The batch route takes
+    # the project and restores only that project's documents.
+    pid = require_project()
+    try:
+        result = client().post("/api/documents/bulk-restore/",
+                               json={"project": pid, "ids": [document_id]})
+    except APIError as exc:
+        if getattr(exc, "status_code", None) in (400, 404):
+            raise APIError(
+                f"{exc}\n\nOnly a deleted document of the active project {pid} can be "
+                "restored (see 'list_deleted_documents'). If it belongs to another "
+                "project, call 'set_project' for that project first."
+            ) from exc
+        raise
     return f"Document {document_id} restored.\n\n{_pretty(result)}"
 
 
@@ -2001,11 +2241,8 @@ def get_document_history(document_id: str, page: int = 1, page_size: int = 25) -
     'page' starts at 1); 'count' and 'next' tell you whether there are more
     pages. A deleted (archived) document is not found here until it is
     restored. Read only."""
-    page_size = max(1, min(int(page_size or 25), 200))
-    result = client().get(
-        f"/api/documents/{document_id}/history/", page=max(1, int(page or 1)), page_size=page_size
-    )
-    return _pretty(result)
+    _fetch_in_project("Document", document_id, f"/api/documents/{document_id}/")
+    return _history_page(f"/api/documents/{document_id}/history/", page, page_size)
 
 
 # ===========================================================================
@@ -2076,8 +2313,23 @@ def get_drawing(drawing_id: str) -> str:
 
     Note: width/height are filled in once the server finishes rendering the PDF
     to an image; right after an upload they may still be null - call this again a
-    moment later until they appear."""
-    return _pretty(client().get(f"/api/drawings/{drawing_id}/"))
+    moment later until they appear. The drawing must be in the active project."""
+    _pid, record = _fetch_in_project("Drawing", drawing_id, f"/api/drawings/{drawing_id}/")
+    return _pretty(record)
+
+
+@_tool('Get Drawing History', read_only=True)
+@_safe
+def get_drawing_history(drawing_id: str, page: int = 1, page_size: int = 25) -> str:
+    """Get a drawing's change history, newest first: each entry has the
+    action, source (web, API, AI...), who made it, when, and changed_fields (a
+    diff against the previous entry); 'snapshot' holds the full record state
+    after that change. 'drawing_id' is a drawing id from 'list_drawings'; the
+    drawing must be in the active project. Pages hold
+    up to 200 entries ('page_size', default 25; 'page' starts at 1); 'count'
+    and 'next' tell you whether there are more pages. Read only."""
+    _fetch_in_project("Drawing", drawing_id, f"/api/drawings/{drawing_id}/")
+    return _history_page(f"/api/drawings/{drawing_id}/history/", page, page_size)
 
 
 @_tool('Update Drawing', destructive=True, idempotent=True)
@@ -2143,18 +2395,7 @@ def update_drawing(
 
     c = client()
     current = c.get(f"/api/drawings/{drawing_id}/")
-    drawing_project = current.get("project") if isinstance(current, dict) else None
-    if isinstance(drawing_project, dict):
-        drawing_project = drawing_project.get("id")
-    if not drawing_project:
-        raise ValueError(
-            f"Drawing {drawing_id} has no project in its API record; refusing to update it."
-        )
-    if str(drawing_project) != str(pid):
-        raise ValueError(
-            f"Drawing {drawing_id} belongs to project {drawing_project}, not the active "
-            f"project {pid}; refusing to update it."
-        )
+    _check_in_project("Drawing", drawing_id, current, pid)
 
     result = c.patch(f"/api/drawings/{drawing_id}/", json=payload, **_totp(totp_code))
     return f"Drawing {drawing_id} updated.\n\n{_pretty(result)}"
@@ -2189,17 +2430,9 @@ def move_drawing_to_package(drawing_id: str, destination_package_id: str) -> str
     destination_package_id = ids["destination_package_id"]
     c = client()
     current = c.get(f"/api/drawings/{drawing_id}/")
-    for label, record in (
-        ("Drawing", current),
-        ("Destination package", c.get(f"/api/packages/{destination_package_id}/")),
-    ):
-        project = record.get("project") if isinstance(record, dict) else None
-        if isinstance(project, dict):
-            project = project.get("id")
-        if not project:
-            raise ValueError(f"{label} has no project in its API record; refusing to move.")
-        if str(project).lower() != str(pid).lower():
-            raise ValueError(f"{label} belongs to project {project}, not the active project {pid}.")
+    _check_in_project("Drawing", drawing_id, current, pid)
+    _check_in_project("Destination package", destination_package_id,
+                      c.get(f"/api/packages/{destination_package_id}/"), pid)
     package = current.get("package")
     if isinstance(package, dict):
         package = package.get("id")
@@ -2378,7 +2611,9 @@ def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean",
     """Render a drawing to a PDF. variant='clean' (default) is the bare drawing;
     variant='map' overlays its map items - give a schema_id to overlay only that
     schema's items, or omit it for the combined map of all. schema_id is used
-    only with variant='map'. Nothing is changed in the project.
+    only with variant='map'. Nothing is changed in the project. Both variants
+    are rendered by QC Database; for the untouched PDF as it was uploaded use
+    'download_drawing_original'.
 
     On the local (stdio) server the PDF is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2406,7 +2641,8 @@ def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str =
                                 as_link: bool = False) -> Any:
     """Render a large-format drawing to a PDF. variant='clean' (default) is the bare
     drawing; variant='flagged' overlays its package-flag markups. Nothing is
-    changed in the project.
+    changed in the project. Both variants are rendered by QC Database; for the
+    untouched PDF as it was uploaded use 'download_large_format_drawing_original'.
 
     On the local (stdio) server the PDF is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2425,6 +2661,97 @@ def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str =
         as_link,
         variant=variant,
     )
+
+
+def _download_original(path: str, what: str, save_path: str, fallback_name: str,
+                       version: int, as_link: bool) -> Any:
+    """Fetch a drawing's stored PDF as uploaded (variant=original)."""
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise ValueError("version is a version number (1, 2, ...), or 0 for the current file.")
+    params: dict[str, Any] = {"variant": "original"}
+    if version:
+        params["version"] = version
+    try:
+        env = _download_b64(path, **params)
+    except APIError as exc:
+        if getattr(exc, "status_code", None) == 413:
+            raise APIError(
+                f"{exc}\n\nThe original file is over the API's inline download size cap, "
+                "and the API has no other route for it. Download it in the web app."
+            ) from exc
+        raise
+    name = env["filename"]
+    # An API without variant=original ignores it and renders the clean PDF,
+    # which it names '<number>_clean.pdf'. That must not pass for the original,
+    # so it is refused before anything is saved or returned.
+    if name.lower().endswith("_clean.pdf"):
+        raise APIError(
+            f"QC Database answered with '{name}': the {what} re-rendered as a clean PDF"
+            + (" (of the current version, not the one asked for)" if version else "")
+            + ", not the file as uploaded. This QC Database does not serve original "
+            "files yet (the API change is not deployed). Nothing was saved. Use the "
+            "web app for the original, or the export tool for a rendered PDF."
+        )
+    return _deliver_download(env["content"], save_path or name or fallback_name, as_link)
+
+
+@_tool('Download Drawing Original', structured_output=False)
+@_safe
+def download_drawing_original(drawing_id: str, save_path: str = "", version: int = 0,
+                              as_link: bool = False) -> Any:
+    """Download a drawing's stored PDF exactly as it was uploaded: the same
+    bytes, not re-rendered and with no overlays. ('export_drawing' renders a
+    new PDF instead.) 'drawing_id' is a drawing id from 'list_drawings'; the
+    drawing must be in the active project. Nothing is changed.
+
+    'version' is 0 (default) for the current file, or the version number of an
+    earlier version archived by 'upload_drawing_version'; a version that has
+    no stored PDF answers 'not found'. A file over the API's inline size cap
+    cannot be downloaded here.
+
+    Needs a QC Database that serves original files. One that does not would
+    answer with a re-rendered clean PDF; this tool recognizes that answer and
+    fails instead of passing it off as the original.
+
+    On the local (stdio) server the PDF is written to 'save_path' on disk; on the
+    hosted server it is returned inline over the MCP connection (save it from the
+    attached file resource) and 'save_path' only names the file. On the hosted
+    server, as_link=True returns a short-lived download link instead of
+    attaching the file."""
+    pid = require_project()
+    return _download_original(
+        f"/api/drawings/projects/{pid}/drawing/{drawing_id}/download/", "drawing",
+        save_path, f"drawing-{drawing_id}-original.pdf", version, as_link)
+
+
+@_tool('Download Large Format Drawing Original', structured_output=False)
+@_safe
+def download_large_format_drawing_original(lfd_id: str, save_path: str = "", version: int = 0,
+                                           as_link: bool = False) -> Any:
+    """Download a large-format drawing's stored PDF exactly as it was uploaded:
+    the same bytes, not re-rendered and with no flag overlays.
+    ('export_large_format_drawing' renders a new PDF instead.) 'lfd_id' is the
+    large-format drawing's id; it must be in the active project. Nothing is
+    changed.
+
+    'version' is 0 (default) for the current file, or the version number of an
+    earlier version archived by 'upload_large_format_drawing_version'; a
+    version that has no stored PDF answers 'not found'. A file over the API's
+    inline size cap cannot be downloaded here.
+
+    Needs a QC Database that serves original files. One that does not would
+    answer with a re-rendered clean PDF; this tool recognizes that answer and
+    fails instead of passing it off as the original.
+
+    On the local (stdio) server the PDF is written to 'save_path' on disk; on the
+    hosted server it is returned inline over the MCP connection (save it from the
+    attached file resource) and 'save_path' only names the file. On the hosted
+    server, as_link=True returns a short-lived download link instead of
+    attaching the file."""
+    pid = require_project()
+    return _download_original(
+        f"/api/drawings/projects/{pid}/large-format/{lfd_id}/download/", "large-format drawing",
+        save_path, f"large-format-{lfd_id}-original.pdf", version, as_link)
 
 
 @_tool('Get Drawing Image', structured_output=False)
@@ -2529,8 +2856,23 @@ def get_map_item(item_id: str) -> str:
     verify where an item landed, or to calibrate the coordinate system before
     placing a batch: compare an existing item's x/y against the drawing's pixel
     width/height from 'get_drawing' (see 'create_map_item' for the coordinate
-    convention)."""
-    return _pretty(client().get(f"/api/mapping/items/{item_id}/"))
+    convention). The item must be in the active project."""
+    _pid, record = _fetch_in_project("Map item", item_id, f"/api/mapping/items/{item_id}/")
+    return _pretty(record)
+
+
+@_tool('Get Map Item History', read_only=True)
+@_safe
+def get_map_item_history(item_id: str, page: int = 1, page_size: int = 25) -> str:
+    """Get a map item's change history, newest first: each entry has the
+    action, source (web, API, AI...), who made it, when, and changed_fields (a
+    diff against the previous entry); 'snapshot' holds the full record state
+    after that change, sign-off stamps included. 'item_id' is a map item id
+    from 'list_map_items'; the item must be in the active project. Pages hold up to 200 entries ('page_size', default 25;
+    'page' starts at 1); 'count' and 'next' tell you whether there are more
+    pages. Read only."""
+    _fetch_in_project("Map item", item_id, f"/api/mapping/items/{item_id}/")
+    return _history_page(f"/api/mapping/items/{item_id}/history/", page, page_size)
 
 
 @_tool('Create Map Item')
@@ -2746,14 +3088,9 @@ def update_map_item(
         or len(payload["label"]) > 100
     ):
         raise ValueError("label must be a nonblank string of at most 100 characters.")
-    pid = require_project()
+    _totp(totp_code)  # a malformed code is refused before any request
+    _fetch_in_project("Map item", item_id, f"/api/mapping/items/{item_id}/")
     c = client()
-    current = c.get(f"/api/mapping/items/{item_id}/")
-    project = current.get("project") if isinstance(current, dict) else None
-    if isinstance(project, dict):
-        project = project.get("id")
-    if not project or str(project) != str(pid):
-        raise ValueError("Map item does not have a verified active-project membership.")
     result = c.patch(f"/api/mapping/items/{item_id}/", json=payload, **_totp(totp_code))
     return f"Map item {item_id} updated.\n\n{_pretty(result)}"
 
@@ -2810,6 +3147,7 @@ def bulk_create_map_items(drawing_id: str, schema_id: str, items: str) -> str:
     parsed = _parse_json_arg("items", items)
     if not isinstance(parsed, list):
         raise ValueError("'items' must be a JSON array of item objects.")
+    _fetch_in_project("Drawing", drawing_id, f"/api/drawings/{drawing_id}/")
     payload: dict[str, Any] = {
         "drawing": drawing_id,
         "schema": schema_id,
@@ -2862,6 +3200,8 @@ def bulk_update_map_items(
     parsed = _parse_json_arg("items", items)
     if not isinstance(parsed, list):
         raise ValueError("'items' must be a JSON array of {id, data} objects.")
+    _totp(totp_code)  # a malformed code is refused before any request
+    _fetch_in_project("Drawing", drawing_id, f"/api/drawings/{drawing_id}/")
     payload: dict[str, Any] = {
         "drawing": drawing_id,
         "schema": schema_id,
@@ -2894,10 +3234,12 @@ def mark_map_item_complete(item_id: str, totp_code: str | None = None) -> str:
     training) for its type. Calling it on an item that is already complete
     RE-STAMPS it with your name and the current time, replacing the earlier
     signer; an accepted item stays accepted. To undo, use
-    'bulk_mark_map_items_complete' with undo=true.
+    'undo_map_item_complete'.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
+    _totp(totp_code)  # a malformed code is refused before any request
+    _fetch_in_project("Map item", item_id, f"/api/mapping/items/{item_id}/")
     result = client().post(f"/api/mapping/items/{item_id}/mark-complete/", **_totp(totp_code))
     return (
         f"Map item {item_id} marked complete (recorded as your sign-off).\n\n{_pretty(result)}"
@@ -2916,10 +3258,12 @@ def mark_map_item_accepted(item_id: str, totp_code: str | None = None) -> str:
     hold) or an open reference request, or when you lack the acceptance
     permission (or a required training) for its type. Calling it on an item
     that is already accepted re-stamps the acceptance with your name and the
-    current time. To undo, use 'bulk_mark_map_items_accepted' with undo=true.
+    current time. To undo, use 'undo_map_item_accepted'.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
+    _totp(totp_code)  # a malformed code is refused before any request
+    _fetch_in_project("Map item", item_id, f"/api/mapping/items/{item_id}/")
     result = client().post(f"/api/mapping/items/{item_id}/mark-accepted/", **_totp(totp_code))
     return (
         f"Map item {item_id} marked accepted (recorded as your sign-off).\n\n{_pretty(result)}"
@@ -2998,6 +3342,46 @@ def _bulk_map_summary(verb: str, requested: list[str], result: Any) -> str:
     return "\n".join(lines)
 
 
+def _require_map_items_in_project(ids: list[str]) -> None:
+    """Refuse a batch of map items that is not in the active project.
+
+    The batch routes take no project: the API works in whichever ONE project
+    the ids belong to (it rejects a batch that spans projects and skips ids it
+    cannot find). So the first id that exists decides: when it is in the
+    active project, every other id the API accepts is too. Normally one GET."""
+    pid = require_project()
+    c = client()
+    for item_id in ids:
+        try:
+            record = c.get(f"/api/mapping/items/{item_id}/")
+        except APIError as exc:
+            if getattr(exc, "status_code", None) == 404:
+                continue
+            raise
+        _check_in_project("Map item", item_id, record, pid)
+        return
+    raise ValueError(
+        f"None of these map items was found in the active project {pid} (missing, "
+        "deleted, or in a project you cannot open). If they belong to another "
+        "project, call 'set_project' for that project first."
+    )
+
+
+def _bulk_map_buyoff(action: str, item_ids: Any, undo: bool, totp_code: str | None) -> str:
+    ids = _bulk_ids("item_ids", item_ids, _BULK_MAP_MAX)
+    _totp(totp_code)  # a malformed code is refused before any request
+    _require_map_items_in_project(ids)
+    result = client().post(
+        f"/api/mapping/items/bulk-mark-{action}/",
+        json={"items": ids, "undo": bool(undo)}, **_totp(totp_code),
+    )
+    if undo:
+        verb = f"Undo {'complete' if action == 'complete' else 'accept'}"
+    else:
+        verb = f"Marked {action} (recorded as your sign-off)"
+    return f"{_bulk_map_summary(verb, ids, result)}\n\n{_pretty(result)}"
+
+
 @_tool('Bulk Mark Map Items Complete', destructive=True, idempotent=True)
 @_safe
 def bulk_mark_map_items_complete(
@@ -3010,7 +3394,7 @@ def bulk_mark_map_items_complete(
     sign-off in it.
 
     'item_ids' is comma-separated ids or a JSON array. Items may be on several
-    drawings but must all be in one project. With undo=true the completion
+    drawings but must all be in the active project. With undo=true the completion
     (and any acceptance) is removed instead - only on the user's explicit
     request. Items the API cannot change (no permission for the type, training
     required, active lock, open reference request, missing) are skipped and
@@ -3023,13 +3407,7 @@ def bulk_mark_map_items_complete(
     authenticator code as totp_code (ask the user for it; one code per call).
     One code covers the whole batch; if it is missing or wrong nothing is
     written."""
-    ids = _bulk_ids("item_ids", item_ids, _BULK_MAP_MAX)
-    result = client().post(
-        "/api/mapping/items/bulk-mark-complete/",
-        json={"items": ids, "undo": bool(undo)}, **_totp(totp_code),
-    )
-    verb = "Undo complete" if undo else "Marked complete (recorded as your sign-off)"
-    return f"{_bulk_map_summary(verb, ids, result)}\n\n{_pretty(result)}"
+    return _bulk_map_buyoff("complete", item_ids, undo, totp_code)
 
 
 @_tool('Bulk Mark Map Items Accepted', destructive=True, idempotent=True)
@@ -3044,7 +3422,7 @@ def bulk_mark_map_items_accepted(
     completed and accepted in one step when you may also complete its type,
     and skipped otherwise.
 
-    'item_ids' is comma-separated ids or a JSON array, all in one project. With
+    'item_ids' is comma-separated ids or a JSON array, all in the active project. With
     undo=true the acceptance is removed instead (the completion stays) - only
     on the user's explicit request. Skipped items (no permission, training
     required, active lock, open reference request, missing) are listed; the
@@ -3056,13 +3434,49 @@ def bulk_mark_map_items_accepted(
     authenticator code as totp_code (ask the user for it; one code per call).
     One code covers the whole batch; if it is missing or wrong nothing is
     written."""
-    ids = _bulk_ids("item_ids", item_ids, _BULK_MAP_MAX)
-    result = client().post(
-        "/api/mapping/items/bulk-mark-accepted/",
-        json={"items": ids, "undo": bool(undo)}, **_totp(totp_code),
-    )
-    verb = "Undo accept" if undo else "Marked accepted (recorded as your sign-off)"
-    return f"{_bulk_map_summary(verb, ids, result)}\n\n{_pretty(result)}"
+    return _bulk_map_buyoff("accepted", item_ids, undo, totp_code)
+
+
+@_tool('Undo Map Item Complete', destructive=True, idempotent=True)
+@_safe
+def undo_map_item_complete(item_id: str, totp_code: str | None = None) -> str:
+    """Remove the completion sign-off of ONE map item of the active project
+    ('item_id' is the map item's id). This VOIDS the recorded completion (who and when) and, if the item was
+    also accepted, its acceptance too; the reply gives the item's new status.
+    Only on the user's explicit request - it withdraws a sign-off someone
+    made. For several items use 'bulk_mark_map_items_complete' with undo=true.
+
+    Not changed (and reported as skipped or unchanged) when the item has an
+    active lock (quality hold), when you lack the sign-off permission or a
+    required training for its type, or when it is not complete. When the item
+    could not be changed for one of those reasons the call may fail with the
+    reason instead.
+
+    Undoing a sign-off counts as a sign-off action. If the project requires 2FA
+    for this sign-off, pass the user's current authenticator code as totp_code
+    (ask the user for it; one code per call)."""
+    return _bulk_map_buyoff("complete", [item_id], True, totp_code)
+
+
+@_tool('Undo Map Item Accepted', destructive=True, idempotent=True)
+@_safe
+def undo_map_item_accepted(item_id: str, totp_code: str | None = None) -> str:
+    """Remove the acceptance sign-off of ONE map item of the active project
+    ('item_id' is the map item's id). This VOIDS the recorded acceptance (who and when); the completion stays, so
+    the item goes back to completed. The reply gives the item's new status.
+    Only on the user's explicit request - it withdraws a sign-off someone
+    made. For several items use 'bulk_mark_map_items_accepted' with undo=true.
+
+    Not changed (and reported as skipped or unchanged) when the item has an
+    active lock (quality hold), when you lack the acceptance permission or a
+    required training for its type, or when it is not accepted. When the item
+    could not be changed for one of those reasons the call may fail with the
+    reason instead.
+
+    Undoing a sign-off counts as a sign-off action. If the project requires 2FA
+    for this sign-off, pass the user's current authenticator code as totp_code
+    (ask the user for it; one code per call)."""
+    return _bulk_map_buyoff("accepted", [item_id], True, totp_code)
 
 
 @_tool('List Repair Codes', read_only=True)
@@ -3084,6 +3498,7 @@ def add_map_item_repair(item_id: str, repair_code: str) -> str:
     that cannot be edited; you cannot add a repair to a repair. Repairs are
     never drawn on the map or its PDF - they appear in item lists, tables and
     exports. A notification is sent."""
+    _fetch_in_project("Map item", item_id, f"/api/mapping/items/{item_id}/")
     result = client().post(
         f"/api/mapping/items/{item_id}/repair/", json={"repair_code": repair_code}
     )
@@ -3729,12 +4144,35 @@ def resolve_note(note_id: str, resolution: str = "") -> str:
     """Mark a note resolved under your name and the current time. The optional
     'resolution' text is stored as the note's follow-up, replacing any follow-up
     already there. Resolving an already-resolved note re-stamps it with your
-    name. There is no tool to reopen a note. A private note can be resolved only
+    name. Use 'reopen_note' to reopen one. A private note can be resolved only
     by its author or the person it is assigned to."""
     pid = require_project()
     payload = {"resolution": resolution} if resolution else None
     result = client().post(f"/api/notes/projects/{pid}/{note_id}/resolve/", json=payload)
     return f"Note {note_id} resolved.\n\n{_pretty(result)}"
+
+
+@_tool('Reopen Note', idempotent=True)
+@_safe
+def reopen_note(note_id: str) -> str:
+    """Reopen a resolved note of the active project ('note_id' is its id from
+    'list_notes'): clears who resolved it and when, so it is open again. The follow-up (resolution) text is kept. Returns
+    the note. A note that is not resolved is refused. A private note can be
+    reopened only by its author or the person it is assigned to. Needs the
+    notes:write scope, and a QC Database that has the reopen route (an older
+    one answers 'not found')."""
+    pid = require_project()
+    try:
+        result = client().post(f"/api/notes/projects/{pid}/{note_id}/reopen/")
+    except APIError as exc:
+        if getattr(exc, "status_code", None) in (404, 405):
+            raise APIError(
+                f"{exc}\n\nEither note {note_id} is not a note of the active project "
+                "that you can see, or this QC Database cannot reopen notes yet (the API "
+                "change is not deployed); then reopen it in the web app."
+            ) from exc
+        raise
+    return f"Note {note_id} reopened.\n\n{_pretty(result)}"
 
 
 # ===========================================================================
@@ -3888,8 +4326,7 @@ def mark_itp_complete(item_id: str, totp_code: str | None = None) -> str:
     Rejected while the line has an active lock (quality hold), an open reference
     request, or a required photo that is not attached yet. Calling it on a line
     that is already complete RE-STAMPS it with your name and the current time,
-    replacing the earlier signer. To undo, use 'bulk_mark_itp_complete' with
-    undo=true.
+    replacing the earlier signer. To undo, use 'undo_itp_complete'.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -3910,8 +4347,7 @@ def mark_itp_accepted(item_id: str, totp_code: str | None = None) -> str:
     Rejected when the line is not complete yet, or has an active lock (quality
     hold), an open reference request, or a required photo that is missing.
     Calling it on a line that is already accepted re-stamps the acceptance with
-    your name and the current time. To undo, use 'bulk_mark_itp_accepted' with
-    undo=true.
+    your name and the current time. To undo, use 'undo_itp_accepted'.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -4005,6 +4441,44 @@ def bulk_mark_itp_accepted(item_ids: str, undo: bool = False, totp_code: str | N
     One code covers the whole batch; if it is missing or wrong nothing is
     written."""
     return _bulk_itp("accepted", item_ids, undo, totp_code)
+
+
+@_tool('Undo ITP Complete', destructive=True, idempotent=True)
+@_safe
+def undo_itp_complete(item_id: str, totp_code: str | None = None) -> str:
+    """Remove the completion sign-off of ONE ITP line item of the active
+    project ('item_id' is the line's id). This VOIDS the recorded completion (who and when) and, if the
+    line was also accepted, its acceptance too. Only on the user's explicit
+    request - it withdraws a sign-off someone made. For several lines use
+    'bulk_mark_itp_complete' with undo=true.
+
+    The reply says whether the line was changed, skipped (with the reason, e.g.
+    an active lock / quality hold) or unchanged (it was not complete). When it
+    is skipped the call may fail with the reason instead.
+
+    Undoing a sign-off counts as a sign-off action. If the project requires 2FA
+    for this sign-off, pass the user's current authenticator code as totp_code
+    (ask the user for it; one code per call)."""
+    return _bulk_itp("complete", [item_id], True, totp_code)
+
+
+@_tool('Undo ITP Accepted', destructive=True, idempotent=True)
+@_safe
+def undo_itp_accepted(item_id: str, totp_code: str | None = None) -> str:
+    """Remove the acceptance sign-off of ONE ITP line item of the active
+    project ('item_id' is the line's id). This VOIDS the recorded acceptance (who and when); the completion
+    stays. Only on the user's explicit request - it withdraws a sign-off
+    someone made. For several lines use 'bulk_mark_itp_accepted' with
+    undo=true.
+
+    The reply says whether the line was changed, skipped (with the reason, e.g.
+    an active lock / quality hold) or unchanged (it was not accepted). When it
+    is skipped the call may fail with the reason instead.
+
+    Undoing a sign-off counts as a sign-off action. If the project requires 2FA
+    for this sign-off, pass the user's current authenticator code as totp_code
+    (ask the user for it; one code per call)."""
+    return _bulk_itp("accepted", [item_id], True, totp_code)
 
 
 # ===========================================================================
@@ -4143,6 +4617,7 @@ def add_lock(
     item_id: str,
     assigned_to: str = "",
     assigned_user_type: str = "",
+    comment: str = "",
 ) -> str:
     """Place a quality-hold lock on a map item or ITP line item - a construction
     witness/hold point (fit-up inspection, tack-up inspection, weld-area cleanliness
@@ -4165,7 +4640,9 @@ def add_lock(
     one. 'item_type' is 'map_item' or 'itp_line_item' and 'item_id' is that item's id
     (it must be in the current project). Optionally assign the hold to a project member (assigned_to =
     their user id) and/or a user type (assigned_user_type = a user type id) - those
-    are who is expected to perform the inspection (a notification is sent). Only
+    are who is expected to perform the inspection (a notification is sent).
+    'comment' is an optional free-text note on why the hold is placed (up to
+    2,000 characters); it is stored on the lock and shown with it. Only
     one active lock of a given type may exist on an item; placing a duplicate is
     rejected. You also need the project's permission to place that lock type."""
     pid = require_project()
@@ -4179,6 +4656,8 @@ def add_lock(
         payload["assigned_user_id"] = assigned_to
     if assigned_user_type:
         payload["assigned_user_type_id"] = assigned_user_type
+    if comment and comment.strip():
+        payload["comment"] = comment.strip()
     result = client().post(f"/api/locks/projects/{pid}/locks/", json=payload)
     return (
         f"Placed a quality hold on {item_type} {item_id} (recorded under your name; "
@@ -4471,9 +4950,11 @@ def create_reference(
     pass (the API default), fail, compliant, non-compliant, or pending-review
     (a human has not yet decided). 'note' is optional (up to 255 characters).
 
-    This only creates the link. Unlike linking in the web app, it does NOT mark
-    an open reference request for that item fulfilled: the request stays open
-    (check with 'list_reference_requests')."""
+    Creating the link also closes (marks fulfilled) the open reference requests
+    on that source item that the new link satisfies, as linking in the web app
+    does, and notifies about it. The reply lists the ids of the requests it
+    closed. A QC Database that does not have this change yet reports none and
+    leaves the requests open: check with 'list_reference_requests'."""
     pid = require_project()
     payload: dict[str, Any] = {"target_type": target_type, "target_id": target_id}
     if status:
@@ -4488,9 +4969,20 @@ def create_reference(
     result = client().post(
         f"/api/references/projects/{pid}/{source_type}/{source_id}/", json=payload
     )
+    if isinstance(result, dict) and isinstance(result.get("fulfilled_requests"), list):
+        closed = [str(r) for r in result["fulfilled_requests"]]
+        requests_note = (
+            f"Closed {len(closed)} open reference request(s): {', '.join(closed)}."
+            if closed else "No open reference request was closed by this link."
+        )
+    else:
+        requests_note = (
+            "QC Database did not report closing any reference request; an open request "
+            "for this item may still be open (check with 'list_reference_requests')."
+        )
     return (
-        f"Reference created: {source_type} {source_id} -> {target_type} {target_id}.\n\n"
-        f"{_pretty(result)}"
+        f"Reference created: {source_type} {source_id} -> {target_type} {target_id}.\n"
+        f"{requests_note}\n\n{_pretty(result)}"
     )
 
 
@@ -4501,7 +4993,10 @@ def turnover_report() -> str:
     counts of open and fulfilled reference requests (the 'what's missing'
     list), counts of ITP line items not yet completed and not yet accepted, and
     the first 15 open requests with their assignee. It looks at nothing else
-    (not map item buy-off, locks or documents). Takes no arguments."""
+    (not map item buy-off, locks or documents). Takes no arguments. An open
+    request is closed by linking its evidence with 'create_reference', whose
+    reply names the requests it closed (none on a QC Database without that
+    change)."""
     pid = require_project()
     c = client()
     truncated = False
@@ -4544,8 +5039,8 @@ def turnover_report() -> str:
                   "completion or acceptance."]
     else:
         lines += ["", "Use 'list_reference_requests' to see the full punch list. "
-                  "'create_reference' links evidence to an item; it does not mark an "
-                  "open request fulfilled."]
+                  "'create_reference' links evidence to an item and reports which "
+                  "open requests that closed."]
     return "\n".join(lines)
 
 
@@ -5643,6 +6138,50 @@ def generate_qr_code(url: str, save_path: str = "") -> Any:
     return text
 
 
+_QR_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+@_tool('Resolve QR Code', read_only=True)
+@_safe
+def resolve_qr_code(code: str) -> str:
+    """Look up what a QC Database QR code points at. 'code' is the text read
+    from the label: the full short URL (https://.../qr/<token>) or the bare
+    token. Returns the token, the internal app path it forwards to, the
+    project it was made for, and 'target': kind (drawing, map_item or other)
+    with the object's id and project id when known - use that id with
+    'get_drawing' / 'get_map_item' after 'set_project' for its project.
+
+    Read only: unlike opening the link in a browser, no scan is recorded.
+    Works across the projects of your organization that you can open; a code
+    from another organization, or into a project you are not a member of,
+    answers 'not found' like an unknown one. Needs the qr:read scope."""
+    text = (code or "").strip().split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    if "/" in text:  # a link: the token is what follows /qr/
+        head, _, token = text.rpartition("/")
+        if not head.endswith("/qr"):
+            token = ""
+    else:
+        token = text
+    if not _QR_TOKEN.fullmatch(token):
+        raise ValueError(
+            "code must be a QC Database QR link (https://.../qr/<token>) or the bare token.")
+    result = client().get(f"/api/qr/{token}/")
+    out = _pretty(result)
+    target = result.get("target") if isinstance(result, dict) else None
+    project = None
+    if isinstance(target, dict):
+        project = target.get("project_id")
+    if not project and isinstance(result, dict):
+        project = result.get("project_id")
+    active = (client().store.get_active_project() or {}).get("id")
+    if project and str(project).lower() != str(active or "").lower():
+        out += (
+            f"\n\nThis code points into project {project}, which is not the active "
+            f"project. Call 'set_project' with that project_id before using its ids."
+        )
+    return out
+
+
 # ===========================================================================
 # Semantic search (meaning-based, ranked by relevance)
 # ===========================================================================
@@ -6168,8 +6707,9 @@ def validate_training_bundle(training_id: str, folder_path: str = "", files: str
     the upload limits and manifest rules. Sends paths, sizes and hashes - never
     file contents. The full pre-checks (the content scan) run when you upload a
     private version with 'upload_training_version', which is also free. Nothing
-    is stored, but it is for people who may upload to the training and the API
-    asks for the trainings:write scope.
+    is stored. It is for people who may upload to the training, and needs only
+    the trainings:read scope (a QC Database without that change still asks for
+    trainings:write).
 
     On the local server pass folder_path and the manifest is computed for you.
     Otherwise pass files as a JSON array of {path, size, sha256} and, ideally,
@@ -6437,6 +6977,20 @@ def list_assignments(training_id: str = "", user_id: str = "", project_id: str =
     params = {k: v for k, v in {"training_id": training_id, "user_id": user_id,
                                  "project_id": project_id}.items() if v}
     return _pretty(client().get("/api/trainings/assignments/", **params))
+
+
+@_tool('List Assignments Of A Training', read_only=True)
+@_safe
+@_trainings
+def list_training_assignments(training_id: str) -> str:
+    """ADMIN ONLY. The active assignment records of ONE training, newest
+    first: what each one targets (a person, user type, project role, project,
+    crew or the whole workspace), its terms (due date, validity, recurrence)
+    and how many people it reaches. 'training_id' is from 'list_trainings'. A
+    Project Admin sees only the assignments of projects they administer. For
+    each person's status (completed, due, overdue) use 'list_assignments'.
+    Read only; trainings are not tied to the active project."""
+    return _pretty(client().get(f"/api/trainings/{training_id}/assignments/"))
 
 
 @_tool('List Permission Requirements', read_only=True)
@@ -7262,6 +7816,256 @@ def reply_to_forum_post(post_id: str, content: str, parent_reply_id: str = "", i
     else:
         reply = client().post(f"/api/forum/posts/{post_id}/replies/", json=fields)
     return f"Replied to post {post_id}.\n\n{_forum_record(reply)}"
+
+
+# ===========================================================================
+# Notifications (the signed-in user's own inbox and preferences)
+# ===========================================================================
+# Every route is caller-scoped: it reads or changes only the signed-in user's
+# own notifications and preferences in their organization, across all of their
+# projects - so these tools do not use the active project (a 'project_id'
+# filter narrows to one). The notifications scopes were added to DEFAULT_SCOPES
+# after the first release, so an older connection lacks them.
+_notifications = _needs_scope("Notifications", "notifications:read / notifications:write")
+
+
+def _notification_filters(category: str, event_type: str, project_id: str) -> dict[str, Any]:
+    return {"category": category or None, "event_type": event_type or None,
+            "project": project_id or None}
+
+
+def _preference_entries(raw: Any, need_level: bool) -> list[dict[str, Any]]:
+    parsed = _parse_json_arg("preferences", raw) if isinstance(raw, str) else raw
+    if isinstance(parsed, dict) and parsed:
+        parsed = [parsed]
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError("'preferences' must be a non-empty JSON array of objects.")
+    entries = []
+    for entry in parsed:
+        if not isinstance(entry, dict) or not entry.get("category"):
+            raise ValueError("Each preference needs a 'category' (see 'list_notification_event_types').")
+        unknown = set(entry) - {"category", "project", "level"}
+        if unknown:
+            raise ValueError(f"Unknown preference key(s): {', '.join(sorted(unknown))}.")
+        clean: dict[str, Any] = {"category": entry["category"]}
+        if entry.get("project"):
+            clean["project"] = entry["project"]
+        if need_level:
+            if entry.get("level") not in ("off", "direct", "all"):
+                raise ValueError("Each preference needs a 'level': off, direct or all.")
+            clean["level"] = entry["level"]
+        entries.append(clean)
+    return entries
+
+
+@_tool('List Notifications', read_only=True)
+@_safe
+@_notifications
+def list_notifications(
+    unread: bool = False,
+    direct: bool = False,
+    category: str = "",
+    event_type: str = "",
+    project_id: str = "",
+    since: str = "",
+    page: int = 1,
+    page_size: int = 25,
+) -> str:
+    """List YOUR notifications in your organization (all your projects, not
+    only the active one), newest first. Each has an id, event type and
+    category, title and message, the project and the person who caused it,
+    whether it is read, a link, and a 'cursor'. The reply also gives 'count'
+    (all that match), 'next' (set when there is another page), 'unread_count'
+    (all your unread, unfiltered) and 'next_cursor'. Reading the list does not
+    mark anything read. Needs the notifications:read scope.
+
+    Filters, all optional and combined (AND):
+    - unread=True: only unread ones.
+    - direct=True: only those addressed to you (assigned, mentioned, target).
+    - category / event_type: one category or event type, e.g.
+      'map_items.assigned' (see 'list_notification_event_types'; an unknown
+      value is refused).
+    - project_id: only that project's notifications.
+    - since: a cursor from an earlier reply ('next_cursor' or an item's
+      'cursor'). Returns only notifications NEWER than it, oldest first - pass
+      the last 'next_cursor' back to see what arrived since.
+    - page (from 1) and page_size (default 25, at most 200)."""
+    page_size = max(1, min(int(page_size or 25), 200))
+    payload = client().get(
+        "/api/notifications/",
+        unread="true" if unread else None,
+        direct="true" if direct else None,
+        since=since or None,
+        page=max(1, int(page or 1)),
+        page_size=page_size,
+        **_notification_filters(category, event_type, project_id),
+    )
+    return f"{_DATA_FENCE}\n\n{_pretty(payload)}"
+
+
+@_tool('Get Notification', read_only=True)
+@_safe
+@_notifications
+def get_notification(notification_id: str) -> str:
+    """Get one of YOUR notifications ('notification_id' is its id from
+    'list_notifications'): event
+    type, category, title, message, project, who caused it, the related
+    object, link, and whether it is read. Someone else's notification answers
+    'not found'. Does not mark it read. Needs the notifications:read scope."""
+    return f"{_DATA_FENCE}\n\n{_pretty(client().get(f'/api/notifications/{notification_id}/'))}"
+
+
+@_tool('Get Unread Notification Count', read_only=True)
+@_safe
+@_notifications
+def get_unread_notification_count() -> str:
+    """Count YOUR unread notifications in your organization: the total, the
+    count per category (categories with none are left out), and
+    'latest_cursor' - the cursor of your newest notification, read or not (when
+    it differs from the one you last saw, something new has arrived). Takes no
+    arguments. Needs the notifications:read scope."""
+    return _pretty(client().get("/api/notifications/unread-count/"))
+
+
+@_tool('Mark Notification Read', idempotent=True)
+@_safe
+@_notifications
+def mark_notification_read(notification_id: str) -> str:
+    """Mark ONE of your notifications read ('notification_id' is its id from
+    'list_notifications'). Returns the notification. Only your
+    own inbox changes; nobody is notified. Marking one that is already read
+    changes nothing. Needs the notifications:write scope."""
+    result = client().post(f"/api/notifications/{notification_id}/read/")
+    return f"Notification {notification_id} marked read.\n\n{_pretty(result)}"
+
+
+@_tool('Mark Notification Unread', idempotent=True)
+@_safe
+@_notifications
+def mark_notification_unread(notification_id: str) -> str:
+    """Mark ONE of your notifications unread again ('notification_id' is its id
+    from 'list_notifications'). Returns the notification.
+    Only your own inbox changes. Needs the notifications:write scope."""
+    result = client().post(f"/api/notifications/{notification_id}/unread/")
+    return f"Notification {notification_id} marked unread.\n\n{_pretty(result)}"
+
+
+@_tool('Mark All Notifications Read', idempotent=True)
+@_safe
+@_notifications
+def mark_all_notifications_read(
+    notification_ids: str = "",
+    since: str = "",
+    up_to: str = "",
+    category: str = "",
+    event_type: str = "",
+    project_id: str = "",
+    direct: bool = False,
+    confirm_all: bool = False,
+) -> str:
+    """Mark many of YOUR unread notifications read in one call, and return how
+    many changed and how many are still unread. Only your own inbox changes.
+    It acts on EVERY unread notification that matches, not only the ones a
+    list call showed, so bound it:
+
+    - notification_ids: comma-separated ids or a JSON array - exactly the
+      ones you showed the user (ids that are not yours are ignored).
+    - since / up_to: cursors. Only notifications newer than 'since' and at or
+      older than 'up_to'. Pass the 'next_cursor' of the page you showed as
+      up_to so anything that arrived later stays unread.
+    - category, event_type, project_id, direct=True: the same filters as
+      'list_notifications'.
+
+    With none of these it would mark EVERYTHING you have unread as read: that
+    is refused unless confirm_all=True, which you pass only when the user asked
+    to clear the whole inbox. Needs the notifications:write scope."""
+    body: dict[str, Any] = {k: v for k, v in _notification_filters(
+        category, event_type, project_id).items() if v}
+    if notification_ids and str(notification_ids).strip():
+        body["ids"] = _ids_arg("notification_ids", notification_ids)
+    if since:
+        body["since"] = since
+    if up_to:
+        body["up_to"] = up_to
+    if direct:
+        body["direct"] = True
+    if not body and not confirm_all:
+        raise ValueError(
+            "This would mark EVERY unread notification read. Give notification_ids, a "
+            "since / up_to cursor or a filter - or pass confirm_all=True if the user "
+            "asked to clear the whole inbox."
+        )
+    result = client().post("/api/notifications/mark-all-read/", json=body)
+    marked = result.get("marked") if isinstance(result, dict) else None
+    left = result.get("unread_count") if isinstance(result, dict) else None
+    return f"Marked {marked} notification(s) read; {left} still unread.\n\n{_pretty(result)}"
+
+
+@_tool('List Notification Event Types', read_only=True)
+@_safe
+@_notifications
+def list_notification_event_types() -> str:
+    """List what QC Database can notify about: the notification categories,
+    the event types in each (their keys, e.g. 'map_items.assigned', labels and
+    the payload fields each carries), and the preference levels (off, direct,
+    all). Use the keys as 'category' / 'event_type' filters and in the
+    preference tools. The same for everyone; takes no arguments. Needs the
+    notifications:read scope."""
+    return _pretty(client().get("/api/notifications/event-types/"))
+
+
+@_tool('Get Notification Preferences', read_only=True)
+@_safe
+@_notifications
+def get_notification_preferences() -> str:
+    """Show YOUR notification preferences: for every category the level in
+    effect across the organization (off = nothing, direct = only events
+    addressed to you, all = every event in your projects), its built-in
+    default and whether you changed it ('source' is tenant) - plus your
+    per-project overrides. A project override wins over the organization-wide
+    level, which wins over the default. Takes no arguments. Needs the
+    notifications:read scope."""
+    return _pretty(client().get("/api/notifications/preferences/"))
+
+
+@_tool('Update Notification Preferences', destructive=True, idempotent=True)
+@_safe
+@_notifications
+def update_notification_preferences(preferences: str) -> str:
+    """Set YOUR notification levels. 'preferences' is a JSON array of
+    {"category", "level", "project"}: category is a key from
+    'list_notification_event_types'; level is off, direct or all; project is
+    optional - a project id (one you are an active member of) makes it an
+    override for that project only, leaving it out sets the level for the
+    whole organization. Each entry replaces your current setting for that
+    category (and project); others are untouched. All or nothing: one bad
+    entry and nothing is saved. Returns your preferences as they now stand.
+    Changes only what YOU are notified about, from now on - confirm with the
+    user first. Needs the notifications:write scope.
+
+    Example: [{"category": "notes", "level": "direct"},
+              {"category": "locks", "level": "all", "project": "<project id>"}]"""
+    entries = _preference_entries(preferences, need_level=True)
+    result = client().put("/api/notifications/preferences/", json={"preferences": entries})
+    return f"Notification preferences saved ({len(entries)} set).\n\n{_pretty(result)}"
+
+
+@_tool('Reset Notification Preferences', destructive=True, idempotent=True)
+@_safe
+@_notifications
+def reset_notification_preferences(preferences: str) -> str:
+    """Remove YOUR own notification settings so they fall back to what they
+    inherit. 'preferences' is a JSON array of {"category", "project"}: with a
+    project id it removes that project's override (back to your
+    organization-wide level); without one it removes your organization-wide
+    setting (back to the built-in default). Entries you never set are ignored.
+    Returns your preferences as they now stand. Confirm with the user first.
+    Needs the notifications:write scope.
+
+    Example: [{"category": "notes"}, {"category": "locks", "project": "<project id>"}]"""
+    entries = _preference_entries(preferences, need_level=False)
+    result = client().delete("/api/notifications/preferences/", json={"preferences": entries})
+    return f"Notification preferences reset ({len(entries)} given).\n\n{_pretty(result)}"
 
 
 # Attach the hosted upload/download bridge (begin_upload tool + transfer routes).

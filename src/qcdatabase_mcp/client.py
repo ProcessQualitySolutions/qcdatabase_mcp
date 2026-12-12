@@ -545,8 +545,11 @@ class QCClient:
     ) -> Any:
         return self.request("PUT", path, json=json, params=params, totp_code=totp_code)
 
-    def delete(self, path: str, *, totp_code: str | None = None, **params: Any) -> Any:
-        return self.request("DELETE", path, params=params, totp_code=totp_code)
+    def delete(
+        self, path: str, json: Any | None = None, *, totp_code: str | None = None, **params: Any
+    ) -> Any:
+        # A few routes read a JSON body on DELETE (notification preferences).
+        return self.request("DELETE", path, json=json, params=params, totp_code=totp_code)
 
     def download(self, path: str, **params: Any) -> bytes:
         """GET a binary file (a rendered PDF, an original upload) and return its

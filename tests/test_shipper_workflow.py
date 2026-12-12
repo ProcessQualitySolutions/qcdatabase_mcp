@@ -46,7 +46,7 @@ def calls(monkeypatch):
     def handler(request: httpx.Request):
         request.read()
         seen.append(request)
-        body = seen.responses.get((request.method, request.url.path), {"id": "x"})
+        body = seen.responses.get((request.method, request.url.path), {"id": "x", "project": "p1"})
         if isinstance(body, httpx.Response):
             return body
         return httpx.Response(200, json=body)

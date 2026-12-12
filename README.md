@@ -185,13 +185,18 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Find your way around:** `list_tenants`, `list_projects`, `set_project`,
   `get_active_project`, `list_project_members`, `list_lists`, `list_list_items`,
   `list_map_item_schemas`, `get_map_item_schema`, `list_document_folders`,
-  `list_form_schemas`
+  `list_form_schemas`. Tools work in the project `set_project` chose: a tool
+  given the id of a record in another project refuses it and says to call
+  `set_project` for that project first
 - **Controlled-vocabulary lists:** `create_list_item`, `update_list_item`,
   `delete_list_item` (a soft delete — the entry stops appearing in list reads but
-  stays on record)
-- **Projects, jobs & packages:** `update_project`, `list_jobs`, `create_job`,
-  `update_job`, `list_packages`, `create_package`, `update_package`,
-  `list_line_specs`, `create_line_spec`, `update_line_spec` (updates change only
+  stays on record), `get_list_item_history`
+- **Projects, jobs & packages:** `update_project`, `list_jobs`, `get_job`,
+  `create_job`, `update_job`, `list_packages`, `get_package`, `create_package`,
+  `update_package`, `list_package_types` (the organization's package type codes;
+  an unknown or inactive code is refused), `list_line_specs`, `get_line_spec`
+  (the requirements text and attached documents), `create_line_spec`,
+  `update_line_spec` (updates change only
   the fields you pass; name a field in `clear` to empty it),
   `attach_line_spec_documents`, `detach_line_spec_documents`,
   `generate_line_spec_requirements` (an AI draft; save it with `update_line_spec`)
@@ -202,20 +207,25 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Drawings:** `list_drawings` (filter by type, status, job, package, or
   `updated_since` to see only drawings changed since a date-time; 25 short rows
   to a page, see [Long lists](#long-lists)), `get_drawing` (incl. pixel width/height — the
-  HTML5-canvas coordinate space for map items), `export_drawing`,
-  `export_large_format_drawing`, `update_drawing` (identifying metadata),
+  HTML5-canvas coordinate space for map items), `get_drawing_history`,
+  `export_drawing`, `export_large_format_drawing` (both render a PDF),
+  `download_drawing_original`, `download_large_format_drawing_original` (the
+  stored PDF exactly as uploaded, or an earlier version of it),
+  `update_drawing` (identifying metadata),
   `move_drawing_to_package` (existing drawing and destination in the active
   project; only changes package assignment, without uploading or duplicating)
 - **Fillable PDF forms:** `list_fillable_templates`, `get_fillable_template`,
   `download_fillable_template`, `submit_fillable_template`
 - **Documents:** `list_documents` (filter by folder, status, job, package,
   tags and metadata values; 25 short rows to a page, see [Long lists](#long-lists)),
-  `get_document_history`, `delete_document`,
+  `update_document` (title, file name, job, package, report date, tags,
+  metadata), `get_document_history`, `delete_document`,
   `bulk_delete_documents`, `list_deleted_documents`, `restore_document`,
   `bulk_restore_documents` (deletes are soft: the document is archived and can be
-  restored). `download_document` is the document export
+  restored). `download_document` is the document export: the stored file as
+  uploaded
 - **Structured data:** `get_document`, `set_document_extracted_data`,
-  `list_map_items`, `get_map_item`, `create_map_item`
+  `list_map_items`, `get_map_item`, `get_map_item_history`, `create_map_item`
   (place welds/flanges by pixel coordinates), `update_map_item` (rename, move,
   notes, assignee, working status), `bulk_create_map_items`,
   `bulk_update_map_items` (batch up to 500 items on one drawing/schema). **Always
@@ -226,15 +236,17 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Inspection forms & notes:** `list_form_submissions`, `create_form_submission`,
   `get_form_submission`, `update_form_submission`, `complete_form_submission`,
   `create_note`, `list_notes` (the public feed plus your own private notes;
-  each row says open or resolved), `resolve_note`
+  each row says open or resolved), `resolve_note`, `reopen_note`
 - **Photos:** `list_photos`, `attach_photo`
 - **ITP & sign-offs (your call):** `list_itp_line_items`, `get_itp_line_item`,
   `create_itp_line_item`, `update_itp_line_item`, `mark_map_item_complete`,
   `mark_map_item_accepted`, `mark_itp_complete`, `mark_itp_accepted`; batches
   (one request, so one authenticator code when the project requires 2FA):
   `bulk_mark_map_items_complete`, `bulk_mark_map_items_accepted` (up to 500),
-  `bulk_mark_itp_complete`, `bulk_mark_itp_accepted` (up to 500). See
-  [2FA sign-offs](#2fa-sign-offs)
+  `bulk_mark_itp_complete`, `bulk_mark_itp_accepted` (up to 500); undo one
+  sign-off (it voids the recorded signer and time, only at your request):
+  `undo_map_item_complete`, `undo_map_item_accepted`, `undo_itp_complete`,
+  `undo_itp_accepted`. See [2FA sign-offs](#2fa-sign-offs)
 - **Quality-hold locks (witness/hold points — the user's call):** `list_lock_types`
   (read only), `list_locks`, `get_lock`, `add_lock` (place a hold point — fit-up,
   tack-up, weld-cleanliness, FME, final-closure, boiler-tube FME sponge-in/sponge-out,
@@ -250,7 +262,8 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
   exposed here — that permission-sensitive setup is done in the web app's Project
   Admin, and the assistant will point you there
 - **Turnover (the important part):** `list_reference_requests`,
-  `create_reference_request`, `list_references`, `create_reference`,
+  `create_reference_request`, `list_references`, `create_reference` (also
+  closes the open reference requests the new link satisfies, and lists them),
   `turnover_report`
 - **Shippers:** `list_shippers`, `get_shipper`, `list_shipper_line_items`,
   `list_shipper_types`, `list_shipper_locations`, `create_shipper`,
@@ -296,7 +309,8 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Training compliance:** `assign_training` and `invite_users` (admins; both
   preview until `confirm=True`, at most 200 people), `list_assignments` (the
   Training Matrix: completed / due / overdue / expired, and blocked / grace for
-  required trainings), `list_permission_requirements` (which permissions need a
+  required trainings), `list_training_assignments` (the assignment records of
+  one training), `list_permission_requirements` (which permissions need a
   current training; set only in the web app) and `get_my_trainings` (any
   member, one call: required and completed trainings, results, links, and
   gated permissions). Gated actions (accepting map items or ITP rows, lock actions, gated
@@ -335,7 +349,19 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
   `update_grid_view`, `list_grid_view_library`, `get_grid_view_import_plan`,
   `import_grid_view`, `get_grid_view_sources`, `get_grid_source` - see
   [Grid Explorer](#grid-explorer)
-- **Utilities:** `generate_qr_code`
+- **Notifications (your own inbox):** `list_notifications` (filter by unread,
+  direct, category, event type, project, or everything since a cursor),
+  `get_notification`, `get_unread_notification_count`, `mark_notification_read`,
+  `mark_notification_unread`, `mark_all_notifications_read` (bounded by ids, a
+  cursor or a filter; the whole inbox only with `confirm_all=True`),
+  `list_notification_event_types`, `get_notification_preferences`,
+  `update_notification_preferences`, `reset_notification_preferences`. They
+  cover all your projects, not only the active one. Connections approved before
+  these tools existed must re-approve once to get
+  `notifications:read`/`notifications:write` (hosted: reconnect the connector;
+  stdio: run `login` again)
+- **Utilities:** `generate_qr_code`, `resolve_qr_code` (what a scanned QC
+  Database QR code points at)
 
 ### Long lists
 
@@ -585,8 +611,11 @@ These rules are enforced in code by `_guard_local_path` in `server.py`.
 - **"Not logged in."** Ask the assistant to *connect to QC Database* and finish
   the sign-in in your browser.
 - **"No project is set."** Ask it to *work on* a project, or to *list projects*.
-- **"Access denied (403): missing OAuth scope …"** (e.g. `shippers:write` or
-  `qr:write`). Your sign-in was approved before that permission existed. Reconnect
+- **"… belongs to project X, not the active project Y."** The tools only touch
+  records of the project you are working in. Ask the assistant to switch to the
+  other project (`set_project`) and try again.
+- **"Access denied (403): missing OAuth scope …"** (e.g. `shippers:write`,
+  `qr:write` or `notifications:read`). Your sign-in was approved before that permission existed. Reconnect
   the connector (hosted) and approve the named scope; for stdio, delete your
   `store.json` (see **Privacy & safety** for its location) and sign in again —
   that re-registers the app with the current permissions. A 403 that does *not*

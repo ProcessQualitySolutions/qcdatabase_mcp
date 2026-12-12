@@ -33,7 +33,8 @@ from .config import SessionChangedError, Store
 # The everyday-user scope set: read everywhere, plus write where a daily-driver
 # actually needs it. Tenants are read-only by design; lists are writable so an
 # agent can seed a project's Welders / WPS / Heat Numbers lists, and shippers so
-# an agent can build shipments and record receiving.
+# an agent can build shipments and record receiving. Notifications are the
+# signed-in user's own inbox and preferences (read, mark read, set levels).
 # This is the permanent ceiling for the registered client, so it stays as narrow
 # as the "do real turnover work" goal allows. Changing it makes existing installs
 # re-register once (see _register_client), after which users run 'login' again.
@@ -57,6 +58,7 @@ DEFAULT_SCOPES = (
     "forum:read forum:write "
     "gridviews:read gridviews:write griddata:read "
     "qr:read qr:write "
+    "notifications:read notifications:write "
     "manual:read"
 )
 

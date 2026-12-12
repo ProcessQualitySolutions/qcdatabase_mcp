@@ -49,7 +49,7 @@ def calls(monkeypatch):
     def handler(request: httpx.Request):
         request.read()
         seen.append(request)
-        return httpx.Response(200, json=seen.responses.get((request.method, request.url.path), {"id": "x"}))
+        return httpx.Response(200, json=seen.responses.get((request.method, request.url.path), {"id": "x", "project": "p1"}))
 
     http = httpx.Client(base_url="https://qc.test", transport=httpx.MockTransport(handler))
     monkeypatch.setattr(server, "client", lambda: QCClient(store=seen.store, access_token="tok", http=http))
@@ -59,7 +59,8 @@ def calls(monkeypatch):
 
 def test_update_job_sends_only_supplied_fields(calls):
     server.update_job("j1", due_date="2026-12-01", priority="high", description="")
-    assert [(r.method, r.url.path) for r in calls] == [("PATCH", "/api/jobs/j1/")]
+    # The job is read first, to check it is in the active project.
+    assert [(r.method, r.url.path) for r in calls] == [("GET", "/api/jobs/j1/"), ("PATCH", "/api/jobs/j1/")]
     assert calls.bodies("PATCH") == [{"due_date": "2026-12-01", "priority": "high"}]
 
 
@@ -84,7 +85,7 @@ def test_nothing_to_update_sends_nothing(calls):
 
 
 def test_metadata_is_merged_into_existing(calls):
-    calls.responses[("GET", "/api/packages/k1/")] = {"metadata": {"area": "N", "unit": "2", "old": 1}}
+    calls.responses[("GET", "/api/packages/k1/")] = {"project": "p1", "metadata": {"area": "N", "unit": "2", "old": 1}}
     server.update_package("k1", metadata='{"unit": "3", "old": null, "new": true}')
     assert [r.method for r in calls] == ["GET", "PATCH"]
     assert calls.bodies("PATCH") == [{"metadata": {"area": "N", "unit": "3", "new": True}}]

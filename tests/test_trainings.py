@@ -438,7 +438,9 @@ def test_quote_and_crew_tools(calls):
     assert dict(calls[1].url.params) == {"project_id": "p1"}
 
 
-def test_training_required_reaches_the_agent_with_title_expiry_and_link(calls):
+def test_training_required_reaches_the_agent_with_title_expiry_and_link(calls, monkeypatch):
+    monkeypatch.setattr(server, "require_project", lambda: "p1")
+    calls.responses[("GET", "/api/mapping/items/i1/")] = (200, {"id": "i1", "project": "p1"})
     calls.responses[("POST", "/api/mapping/items/i1/mark-accepted/")] = (403, {
         "code": "training_required", "detail": "Requires \"Weld Acceptance\" to accept Welds.",
         "trainings": [{"title": "Weld Acceptance", "expired_at": "2026-10-01T00:00:00Z",
