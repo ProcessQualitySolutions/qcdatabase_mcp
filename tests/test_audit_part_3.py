@@ -92,10 +92,13 @@ def test_shipper_write_tools_name_their_scope():
 
 
 # --- references ---------------------------------------------------------------------------------
-def test_create_reference_does_not_claim_to_fulfil_requests():
+def test_create_reference_says_it_closes_matching_requests():
+    # Owner decision (Dec 2026): creating a reference over the API closes the
+    # matching open requests, as the web app does. An API without the change
+    # reports none, and the description says so.
     doc = _flat(server.create_reference.__doc__)
-    assert "does NOT mark an open reference request" in doc
-    assert "fulfils any open" not in doc
+    assert "closes (marks fulfilled) the open reference requests" in doc
+    assert "does not have this change yet reports none" in doc
 
 
 def test_list_references_accepts_a_drawing_source(calls):
@@ -105,13 +108,13 @@ def test_list_references_accepts_a_drawing_source(calls):
     assert seen[0].url.path == "/api/references/projects/p1/drawing/d1/"
 
 
-def test_turnover_report_does_not_say_references_close_requests(calls):
+def test_turnover_report_points_to_create_reference(calls):
     seen, responses = calls
     responses[("GET", "/api/references/projects/p1/reference-requests/")] = [
         {"id": "r1", "name": "MTR for W1", "assigned_to_name": "Ann"}]
     out = server.turnover_report()
     assert "close items out" not in out
-    assert "does not mark an open request fulfilled" in _flat(out)
+    assert "reports which open requests that closed" in _flat(out)
     assert "turnover-ready" not in out
 
 

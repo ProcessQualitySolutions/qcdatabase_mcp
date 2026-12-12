@@ -63,9 +63,12 @@ def calls(monkeypatch):
         reply = seen.reply
         if callable(reply):
             reply = reply(request)
+        elif request.method == "GET" and request.url.path.startswith("/api/mapping/items/"):
+            # The read a map item tool makes to check the active project.
+            reply = {"id": "x", "project": P}
         if isinstance(reply, httpx.Response):
             return reply
-        return httpx.Response(200, json=reply if reply is not None else {"id": "x"})
+        return httpx.Response(200, json=reply if reply is not None else {"id": "x", "project": P})
 
     http = httpx.Client(base_url="https://qc.test", transport=httpx.MockTransport(handler))
     monkeypatch.setattr(server, "client", lambda: QCClient(store=_Store(), access_token="tok", http=http))
@@ -269,7 +272,10 @@ GATED = [
 @pytest.mark.parametrize("name, args, kwargs, method, path", GATED, ids=[g[0] for g in GATED])
 def test_gated_tool_passes_code_as_header(calls, name, args, kwargs, method, path):
     getattr(server, name)(*args, **kwargs, totp_code=CODE)
-    assert calls.routes() == [(method, path)]
+    # Tools whose endpoint carries no project first read the record (a GET, no
+    # code) to check it is in the active project; the write is the last call.
+    assert calls.routes()[-1] == (method, path)
+    assert all(r.method == "GET" and TOTP_HEADER not in r.headers for r in calls[:-1])
     assert calls[-1].headers[TOTP_HEADER] == CODE
     body = calls[-1].content or b""
     assert CODE.encode() not in body and "totp_code" not in body.decode()
@@ -323,7 +329,9 @@ def test_bulk_map_accept_undo(calls):
     calls.reply = {"success": True, "updated": 2, "items": [{"id": "m1", "status": "completed"},
                                                           {"id": "m2", "status": "completed"}]}
     out = server.bulk_mark_map_items_accepted("m1, m2", undo=True)
-    assert calls.routes() == [("POST", "/api/mapping/items/bulk-mark-accepted/")]
+    # One read (the first id) checks the batch is in the active project.
+    assert calls.routes() == [("GET", "/api/mapping/items/m1/"),
+                              ("POST", "/api/mapping/items/bulk-mark-accepted/")]
     assert calls.body() == {"items": ["m1", "m2"], "undo": True}
     assert out.startswith("Undo accept: 2 of 2")
     assert TOTP_HEADER not in calls[-1].headers
@@ -476,7 +484,7 @@ def test_bulk_undo_is_sent_as_json_boolean(calls):
     calls.reply = {"updated": 0, "items": [], "skipped": [], "unchanged": []}
     server.bulk_mark_itp_complete("i1", undo=True)
     server.bulk_mark_map_items_complete("m1", undo=1)
-    assert calls.body(0)["undo"] is True and calls.body(1)["undo"] is True
+    assert calls.body(0)["undo"] is True and calls.body(-1)["undo"] is True
 
 
 @pytest.mark.parametrize("changed, expect", [

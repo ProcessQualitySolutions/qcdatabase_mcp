@@ -44,7 +44,7 @@ def test_invalid_values_never_call_api(api, values):
 @pytest.mark.parametrize("project", ["other", None, {}, {"id": "other"}])
 def test_project_guard(api, project):
     api[1]["project"] = project
-    with pytest.raises(ToolError, match="active-project"):
+    with pytest.raises(ToolError, match="active project"):
         server.update_map_item("item", label="W3")
     assert len(api[0]) == 1
 

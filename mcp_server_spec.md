@@ -117,11 +117,13 @@ notes:read notes:write
 references:read references:write
 photos:read photos:write
 linespecs:read linespecs:write
-lists:read
+lists:read lists:write
 shippers:read shippers:write
 trainings:read trainings:write
 forum:read forum:write
 gridviews:read gridviews:write griddata:read
+qr:read qr:write
+notifications:read notifications:write
 manual:read
 ```
 
@@ -234,6 +236,19 @@ included. Off by default.
 
 ## 4. Capability surface (by domain)
 
+### Reference implementation: the active project
+
+Several API routes carry no project in their path (`/api/jobs/{id}/`,
+`/api/packages/{id}/`, `/api/line-specs/{id}/…`, `/api/documents/{id}/…`,
+`/api/drawings/{id}/…`, `/api/mapping/items/{id}/…` and the map item batch
+routes), so the API answers them for any project the user belongs to. The
+reference server works in the project `set_project` chose and nowhere else: a
+tool given the id of a record in another project refuses it and names the fix
+(`set_project` for that project). It checks with one read of the record (the
+first id of a batch); `restore_document` uses the batch restore route, which
+takes the project. Tenant-level areas are exempt: tenants, projects, trainings,
+the forum, the user manual, notifications and QR lookup.
+
 ### Reference implementation management boundaries
 
 `move_drawing_to_package` reads drawing and destination package details, verifies
@@ -265,18 +280,26 @@ complete.
   and delete one — a **soft** delete that hides the entry from list reads while
   keeping the record (and who removed it) intact.
 - **Jobs & packages:** `/api/jobs/…`, `/api/packages/…` — work orders and the test
-  packages under them.
+  packages under them. `GET /api/packages/package-types/` lists the tenant's
+  package types (its own list, else the built-in defaults; inactive ones
+  flagged); a package's `package_type` must be an active code from it.
 - **Line specifications:** `/api/line-specs/…`, plus `attach-documents/`, `detach-documents/`
   (`{"document_ids": [...]}`) and `generate-requirements/` (no body; returns an unsaved draft).
 - **Documents:** `/api/documents/…` — upload (optionally filed to a folder whose
   schema drives extraction), read extracted data, upload new versions, download the
-  original, set extracted data, read a document's change history (`{id}/history/`),
+  original (the stored file as uploaded), set extracted data, PATCH the record
+  (title, file name, job, package, report date, tags, metadata; not the folder),
+  read a document's change history (`{id}/history/`; drawings, map items and
+  list items have the same),
   and delete / restore documents (`DELETE {id}/`, `bulk-delete/`, `trash/`,
   `{id}/restore/`, `bulk-restore/`; deletes are **soft** archives). The list
   filters by folder, status, job, package, `tag` and `metadata__<key>`. Fillable-PDF templates live under
   `/api/documents/projects/{project_id}/fillable-templates/…`.
 - **Drawings:** `/api/drawings/…` — isometric and large-format uploads, versions,
-  rendered exports (clean, map-overlay, or flagged variants), and rendered **canvas
+  rendered exports (clean, map-overlay, or flagged variants), the stored PDF as
+  uploaded (`download/?variant=original`, with `version=<n>` for an earlier
+  version; an API without it renders the clean PDF instead, so a server MUST NOT
+  pass that answer off as the original), and rendered **canvas
   images** (PNG). File downloads prefer a proxy-safe base64 file-envelope endpoint
   (a signed object-storage link cannot be fetched from a hosted server) and fall
   back to the raw-binary export for oversized files. A canvas image reports its
@@ -284,7 +307,8 @@ complete.
   in that same top-left-origin space — so the image can be dropped into HTML with
   items placed at those coordinates with no rescaling.
 - **Map items:** `/api/mapping/…` — pins (welds, flanges, fittings) on drawings,
-  with custom schema data, completion/acceptance buy-off, and repair records
+  with custom schema data, completion/acceptance buy-off (and its undo, through
+  the batch routes with `"undo": true`), and repair records
   (`repair-codes`, `repair`). Fetch the map item **schema first** (see §3) and
   preserve the source's geometry form (point welds from PCF vs. rectangular welds
   from .weldb); this makes the server a strong companion to CAD, PCF, and .weldb
@@ -320,7 +344,7 @@ complete.
 - **Inspection forms:** `/api/forms/projects/{project_id}/submissions/…` — create,
   fill (draft), and complete (lock) submissions.
 - **Notes:** `/api/notes/projects/{project_id}/…` — observations/issues, assignment,
-  resolution.
+  resolution, and reopening a resolved note (`{note_id}/reopen/`).
 - **ITP line items:** `/api/packages/projects/{project_id}/itp-line-items/…` — the
   required inspection/test steps, their evidence requirements, and complete/accept
   buy-off.
@@ -329,7 +353,8 @@ complete.
 - **References & turnover:** `/api/references/projects/{project_id}/…` — reference
   requests (the "still needs proof" punch list) and references (links from a source
   item to its proof document/form). Creating a matching reference fulfils an open
-  request. This is the heart of assembling a complete, traceable turnover package.
+  request, and the reply lists the closed requests in `fulfilled_requests` (an
+  API without that change returns no such key and leaves the request open). This is the heart of assembling a complete, traceable turnover package.
 - **Shippers:** `/api/shippers/projects/{project_id}/…` — shipments and their
   line items, plus the project's shipper types and locations. Create a draft
   shipper, edit its header, add / update / remove line items (a **soft** delete),
@@ -373,7 +398,17 @@ complete.
   conversation; it hands the address to the agent, whose own code downloads the
   file and runs the steps locally (the Grid Explorer skill). View names and
   descriptions are written by other users and MUST be treated as data (see §7).
-- **Utilities:** QR generation for internal app paths (`/api/qr/generate/`).
+- **Notifications:** `/api/notifications/…` (`notifications:read` /
+  `notifications:write`) — the signed-in user's own inbox across their projects:
+  list (filters `unread`, `direct`, `category`, `event_type`, `project`; `since`
+  cursor for polling; `page`, `page_size`), read one, `unread-count/`, mark one
+  read / unread, `mark-all-read/`, the `event-types/` catalog, and
+  `preferences/` (GET, PUT to set levels, DELETE with a body to reset).
+  `mark-all-read/` with no bound marks everything: a server SHOULD require an
+  explicit confirmation for that. Notification text is written by other users
+  and MUST be treated as data (see §7).
+- **Utilities:** QR generation for internal app paths (`/api/qr/generate/`) and
+  lookup of a scanned code (`GET /api/qr/{token}/`, `qr:read`; records no scan).
 
 ---
 

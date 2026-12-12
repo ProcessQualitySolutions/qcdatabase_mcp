@@ -47,7 +47,7 @@ def calls(monkeypatch):
     def handler(request: httpx.Request):
         request.read()
         seen.append(request)
-        body = seen.responses.get((request.method, request.url.path), {"id": "x"})
+        body = seen.responses.get((request.method, request.url.path), {"id": "x", "project": "p1"})
         if callable(body):
             body = body(request)
         if isinstance(body, httpx.Response):
@@ -194,7 +194,8 @@ def test_shipper_tool_annotations():
 # ---------------------------------------------------------------------------
 def test_delete_document_route(calls):
     out = server.delete_document("d1")
-    assert calls.routes() == [("DELETE", "/api/documents/d1/")]
+    # The record is read first, to check it is in the active project.
+    assert calls.routes() == [("GET", "/api/documents/d1/"), ("DELETE", "/api/documents/d1/")]
     assert "restore_document" in out
 
 
@@ -222,14 +223,18 @@ def test_restore_trash_and_history_routes(calls):
     server.restore_document("d1")
     server.list_deleted_documents()
     server.get_document_history("d1", page=2, page_size=500)
+    # restore_document uses the batch route, which takes the project: a deleted
+    # document cannot be read by id to check which project it is in.
     assert calls.routes() == [
-        ("POST", "/api/documents/d1/restore/"),
+        ("POST", "/api/documents/bulk-restore/"),
         ("GET", "/api/documents/trash/"),
+        ("GET", "/api/documents/d1/"),
         ("GET", "/api/documents/d1/history/"),
     ]
+    assert calls.bodies("POST") == [{"project": "p1", "ids": ["d1"]}]
     assert dict(calls[1].url.params) == {"project": "p1"}
     # page_size is capped at the API's maximum.
-    assert dict(calls[2].url.params) == {"page": "2", "page_size": "200"}
+    assert dict(calls[3].url.params) == {"page": "2", "page_size": "200"}
 
 
 def test_document_export_falls_back_to_export_route(calls, monkeypatch, tmp_path):

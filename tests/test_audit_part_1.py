@@ -97,13 +97,15 @@ def test_upload_descriptions_state_the_file_rules():
     assert "separate document" in text
 
 
-def test_package_type_is_described_as_an_open_code_list():
+def test_package_type_points_to_the_package_type_list():
+    # The codes are no longer spelled out: the organization's list is read
+    # with 'list_package_types', and the API refuses a code that is not on it.
     for name in ("list_packages", "create_package", "update_package"):
-        text = _desc(name)
-        # The three built-in codes the old descriptions left out.
-        for code in ("pwht", "insulation", "painting"):
-            assert code in text, (name, code)
-        assert "own codes" in text or "its own" in text, name
+        assert "list_package_types" in _desc(name), name
+    for name in ("create_package", "update_package"):
+        assert "unknown or inactive code is refused" in _desc(name), name
+    assert "is_active" not in _desc("list_package_types")  # plain words, not field names
+    assert "built-in" in _desc("list_package_types")
 
 
 def test_session_tools_say_what_a_pinned_login_sees():
@@ -153,9 +155,16 @@ def test_list_item_descriptions():
     assert "restores it" in _desc("delete_list_item")
 
 
+# Tools added inside the audited range after the audit (audit follow-up PR).
+_ADDED_SINCE_AUDIT = {"get_list_item_history", "get_job", "get_package", "list_package_types",
+                      "get_line_spec", "update_document", "get_drawing_history"}
+
+
 def test_the_range_is_the_49_tools_audited():
     names = list(_tools())
-    assert names.index("move_drawing_to_package") - names.index("login") + 1 == 49
+    span = names[names.index("login"):names.index("move_drawing_to_package") + 1]
+    assert _ADDED_SINCE_AUDIT <= set(span)
+    assert len([n for n in span if n not in _ADDED_SINCE_AUDIT]) == 49
 
 
 def test_upload_tools_explain_file_path_on_both_servers():
