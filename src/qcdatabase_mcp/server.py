@@ -2116,9 +2116,11 @@ def move_drawing_to_package(drawing_id: str, destination_package_id: str) -> str
 @_tool('Upload Drawing')
 @_safe
 def upload_drawing(file_path: str, do_not_extract: bool = False) -> str:
-    """Upload an isometric drawing (PDF) to the current project. Multi-page PDFs
-    are split into one drawing per sheet. Set do_not_extract=True to skip the
-    server-side AI extraction.
+    """Upload an isometric drawing (PDF only, max 100 MB) to the current project,
+    unsorted (not filed into a package). Multi-page PDFs are split into one
+    drawing per sheet. Server-side AI extraction of each sheet starts in the
+    background; set do_not_extract=True to skip it (sheets are left 'ready' with
+    empty extracted data for you to fill in).
 
     Before calling this, do two things with the user:
     1. Ask which package the drawing belongs to. If they name one, use
@@ -2151,7 +2153,8 @@ def upload_drawing(file_path: str, do_not_extract: bool = False) -> str:
 @_safe
 def upload_large_format_drawing(file_path: str, do_not_extract: bool = False) -> str:
     """Upload a large-format drawing (P&ID, plan, elevation, overview) PDF to the
-    current project. Set do_not_extract=True to skip server-side AI extraction.
+    current project. Multi-page PDFs are split into one sheet per page. Server-side
+    AI extraction starts in the background; set do_not_extract=True to skip it.
 
     Before calling this, check whether it is a new revision of a large-format
     drawing already in the project - use 'list_drawings' (drawing_type filter)
@@ -2176,9 +2179,10 @@ def upload_large_format_drawing(file_path: str, do_not_extract: bool = False) ->
 @_tool('Upload Drawing To Package')
 @_safe
 def upload_drawing_to_package(package_id: str, file_path: str, do_not_extract: bool = False) -> str:
-    """Upload an isometric drawing (PDF) straight into a specific package in the
-    current project. Multi-page PDFs are split into one drawing per sheet. Set
-    do_not_extract=True to skip server-side AI extraction. If the drawing already
+    """Upload an isometric drawing (PDF only) straight into a specific package in
+    the current project. Multi-page PDFs are split into one drawing per sheet.
+    Server-side AI extraction starts in the background; set do_not_extract=True
+    to skip it. If the drawing already
     comes with its map items (a .zipmap), use 'upload_zipmap' instead - one request
     lands the drawing and every item together.
 
@@ -2206,12 +2210,15 @@ def upload_drawing_to_package(package_id: str, file_path: str, do_not_extract: b
 def upload_drawing_version(
     drawing_id: str, file_path: str, do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
-    """Upload a new revision of an existing drawing (a single-page PDF or image).
-    The current image and its data are archived as a prior version and the new
-    file is swapped in. Set do_not_extract=True to skip server-side extraction.
+    """Upload a new revision of an existing drawing: a single-page PDF or a JPEG,
+    PNG or WebP image (a multi-page PDF is rejected). The current file is
+    archived as a prior version and the new file is swapped in on the same
+    drawing id. The drawing's extracted data is cleared and AI extraction runs
+    again on the new file; set do_not_extract=True to skip that and leave the
+    data empty for you to fill.
 
-    Replacing the file of a record whose extracted data a person has audited
-    overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
+    A new revision clears the drawing's human-audit sign-off and replaces the
+    data that was audited. If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
     pid = require_project()
     name, fh, ctype = _open_file(file_path)
@@ -2233,9 +2240,11 @@ def upload_drawing_version(
 def upload_large_format_drawing_version(
     lfd_id: str, file_path: str, do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
-    """Upload a new revision of an existing large-format drawing. The current file
-    and its data are archived as a prior version. Set do_not_extract=True to skip
-    server-side extraction.
+    """Upload a new revision of an existing large-format drawing (a single-page
+    PDF or image; a multi-page PDF is rejected). The current file is archived as
+    a prior version, the extracted data is cleared and AI extraction runs again
+    on the new file; set do_not_extract=True to skip that and leave the data
+    empty.
 
     A new revision clears a human-audit sign-off on the current data.
     If the project requires 2FA for this sign-off, pass the user's current
@@ -2255,13 +2264,23 @@ def upload_large_format_drawing_version(
     return f"Uploaded new version '{name}' of large-format drawing {lfd_id}.\n\n{_pretty(result)}"
 
 
+def _export_variant(variant: str, allowed: tuple[str, ...]) -> str:
+    """The API renders the clean PDF for any variant it does not know, so a
+    typo would silently return the wrong file under the requested name."""
+    picked = (variant or "clean").strip().lower()
+    if picked not in allowed:
+        raise ValueError(f"variant must be one of {', '.join(allowed)} (got {variant!r}).")
+    return picked
+
+
 @_tool('Export Drawing', structured_output=False)
 @_safe
 def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean", schema_id: str = "",
                    as_link: bool = False) -> Any:
     """Render a drawing to a PDF. variant='clean' (default) is the bare drawing;
     variant='map' overlays its map items - give a schema_id to overlay only that
-    schema's items, or omit it for the combined map of all.
+    schema's items, or omit it for the combined map of all. schema_id is used
+    only with variant='map'. Nothing is changed in the project.
 
     On the local (stdio) server the PDF is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2270,6 +2289,7 @@ def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean",
     On the hosted server, as_link=True returns a short-lived download link instead
     of attaching the file - use it if your client corrupts or can't save attached
     file resources."""
+    variant = _export_variant(variant, ("clean", "map"))
     pid = require_project()
     return _download_file(
         f"/api/drawings/projects/{pid}/drawing/{drawing_id}/download/",
@@ -2277,7 +2297,7 @@ def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean",
         save_path,
         f"drawing-{drawing_id}-{variant}.pdf",
         as_link,
-        variant=variant or None,
+        variant=variant,
         schema_id=schema_id or None,
     )
 
@@ -2287,7 +2307,8 @@ def export_drawing(drawing_id: str, save_path: str = "", variant: str = "clean",
 def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str = "clean",
                                 as_link: bool = False) -> Any:
     """Render a large-format drawing to a PDF. variant='clean' (default) is the bare
-    drawing; variant='flagged' includes the flagged overlay.
+    drawing; variant='flagged' overlays its package-flag markups. Nothing is
+    changed in the project.
 
     On the local (stdio) server the PDF is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2296,6 +2317,7 @@ def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str =
     On the hosted server, as_link=True returns a short-lived download link instead
     of attaching the file - use it if your client corrupts or can't save attached
     file resources."""
+    variant = _export_variant(variant, ("clean", "flagged"))
     pid = require_project()
     return _download_file(
         f"/api/drawings/projects/{pid}/large-format/{lfd_id}/download/",
@@ -2303,18 +2325,20 @@ def export_large_format_drawing(lfd_id: str, save_path: str = "", variant: str =
         save_path,
         f"large-format-{lfd_id}-{variant}.pdf",
         as_link,
-        variant=variant or None,
+        variant=variant,
     )
 
 
 @_tool('Get Drawing Image', structured_output=False)
 @_safe
 def get_drawing_image(drawing_id: str, save_path: str = "", as_link: bool = False) -> Any:
-    """Get a drawing's rendered canvas image (PNG) - the raster you overlay map
-    items onto when building an HTML view. The response states the image's pixel
-    width/height; a map item's x_position/y_position are absolute pixels in that
-    same top-left-origin space, so they drop straight onto the image with no
-    rescaling.
+    """Get a drawing's rendered canvas image (normally a PNG) - the raster you
+    overlay map items onto when building an HTML view. The response states the
+    image's pixel width/height; a map item's x_position/y_position are absolute
+    pixels in that same top-left-origin space, so they drop straight onto the
+    image with no rescaling. Fails with 'not found' while the drawing has no
+    rendered image yet, and with 413 when the image is over the inline size cap
+    (the image has no other route; use 'export_drawing' for a PDF instead).
 
     On the local (stdio) server the image is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2331,11 +2355,13 @@ def get_drawing_image(drawing_id: str, save_path: str = "", as_link: bool = Fals
 @_tool('Get Large Format Drawing Image', structured_output=False)
 @_safe
 def get_large_format_drawing_image(lfd_id: str, save_path: str = "", as_link: bool = False) -> Any:
-    """Get a large-format drawing's rendered canvas image (PNG) - the raster you
-    overlay map items onto when building an HTML view. The response states the
-    image's pixel width/height; a map item's x_position/y_position are absolute
-    pixels in that same top-left-origin space, so they drop straight onto the image
-    with no rescaling.
+    """Get a large-format drawing's rendered canvas image (normally a PNG) - the
+    raster you overlay map items onto when building an HTML view. The response
+    states the image's pixel width/height; a map item's x_position/y_position are
+    absolute pixels in that same top-left-origin space, so they drop straight onto
+    the image with no rescaling. Fails with 'not found' while the drawing has no
+    rendered image yet, and with 413 when the image is over the inline size cap
+    (use 'export_large_format_drawing' for a PDF instead).
 
     On the local (stdio) server the image is written to 'save_path' on disk; on the
     hosted server it is returned inline over the MCP connection (save it from the
@@ -2375,7 +2401,10 @@ def list_map_items(drawing_id: str = "", schema_id: str = "", status: str = "", 
     dates). Pass page=2 and so on for more, page=0 for every item at once, and
     detail=True for every field of each one, including its custom data (large:
     use it with filters, or use 'get_map_item').
-    Optionally filter by drawing id, schema id, status, or a search term."""
+    Optionally filter by drawing id, schema id, status (exactly one of planned,
+    pending, in_progress, na, completed, accepted) or a search term (matched
+    against the label and the notes). Repairs are listed as items of their own.
+    Deleted items, and items on an archived drawing or package, are not listed."""
     pid = require_project()
     items, total, more = _list_page(
         "/api/mapping/items/",
@@ -2397,7 +2426,8 @@ _MAP_ITEM_ROW_KEYS = ("schema_name", "schema", "drawing", "drawing_number", "x_p
 @_safe
 def get_map_item(item_id: str) -> str:
     """Get one map item's full record, including its position (x_position,
-    y_position and the optional second point), status, and custom data. Useful to
+    y_position and the optional second point), status, sign-off stamps
+    (completed_by / accepted_by and when), and custom data. Useful to
     verify where an item landed, or to calibrate the coordinate system before
     placing a batch: compare an existing item's x/y against the drawing's pixel
     width/height from 'get_drawing' (see 'create_map_item' for the coordinate
@@ -2454,11 +2484,15 @@ def create_map_item(
     point - or spreading a point (PCF) weld into a box - degrades the weld map, so
     honor whichever form the source provides. flag_rotation is the flag's
     rotation in degrees; sheet_number targets a sheet on a multi-sheet drawing
-    (default 1).
+    (default 1). A position left out is stored as 0 (the top-left corner), and
+    one outside the drawing is silently moved to its nearest edge - check the
+    stored x/y in the reply.
 
-    Optionally assign it to a project member (assigned_to, a user id), set a
-    starting status (planned/pending/in_progress/na), and link it to a BIM model
-    element with bim_component_id. 'completed' and 'accepted' are sign-offs, so
+    Optionally add free-text notes, assign it to a project member (assigned_to,
+    a user id - an assignment notification is sent), set a starting status
+    (planned/pending/in_progress/na; default pending), and link it to a BIM model
+    element with bim_component_id. If the project auto-applies quality-hold
+    locks to this schema, the new item starts out locked. 'completed' and 'accepted' are sign-offs, so
     they are recorded only through 'mark_map_item_complete' /
     'mark_map_item_accepted', never set here.
 
@@ -2578,8 +2612,13 @@ def update_map_item(
     be edited or deleted until the lock is cleared; the API rejects the call
     with the lock message.
 
-    Setting a working status on a completed/accepted item removes that
-    sign-off, so it counts as a sign-off action. If the project requires 2FA
+    Three edits REMOVE the sign-off of a completed/accepted item: setting a
+    working status, changing its label, or changing its notes (filling in
+    blank notes does not; moving or rotating it does not). The item goes back
+    to pending (or the status you set) and a notification is sent, so confirm
+    with the user first. A repair's label cannot be changed, and a project can
+    restrict renaming to its admins. Removing a sign-off counts as a sign-off
+    action. If the project requires 2FA
     for this sign-off, pass the user's current authenticator code as totp_code
     (ask the user for it; one code per call)."""
     payload = _update_payload(
@@ -2639,7 +2678,9 @@ def bulk_create_map_items(drawing_id: str, schema_id: str, items: str) -> str:
     correctly, and keep the source geometry: PCF welds are single POINT welds,
     .weldb welds are RECTANGULAR (give each item's x_position_2/y_position_2) - see
     'create_map_item'. The batch is atomic: one invalid item rejects the whole
-    request.
+    request. As with 'create_map_item', the project's auto-numbering can replace
+    the labels (the reply lists the stored ones) and auto-applied quality-hold
+    locks are placed on the new items.
 
     'items' is a JSON array of objects, each with:
       - label       (required) the item's label
@@ -2653,10 +2694,15 @@ def bulk_create_map_items(drawing_id: str, schema_id: str, items: str) -> str:
                                         POINT (PCF) weld (see 'create_map_item')
       - flag_rotation                   optional flag rotation in degrees
       - notes                           optional per-item notes
+      - bim_component_id                optional id of the element in the source
+                                        BIM/CAD model (text)
       - data                            optional JSON object of the schema's custom
                                         fields; for fields backed by a controlled
                                         list, use that list item's 'pseudo_code'
                                         pill (from 'list_list_items'), not free text
+    Any other key (status, assigned_to, sheet_number...) is IGNORED here: every
+    item is created pending, unassigned, on sheet 1 - set those afterwards with
+    'update_map_item'.
 
     Example 'items':
       [{"label": "W1", "x_position": 120, "y_position": 340,
@@ -2691,15 +2737,17 @@ def bulk_update_map_items(
     Locked items must be unlocked first (see 'add_lock').
 
     This edits ONLY schema data fields. It cannot move (x_position/y_position/
-    flag_rotation), rename (label), change status, or reassign an item - supplying
-    any of those keys is rejected; use 'update_map_item' for those. Per item the supplied 'data' keys are MERGED
+    flag_rotation), rename (label), edit notes, or change the status, sheet or
+    assignee of an item - supplying any of those keys is rejected; use
+    'update_map_item' for those. Per item the supplied 'data' keys are MERGED
     into the item's existing data (given keys overwrite, omitted keys are left
     unchanged). For fields backed by a controlled list, use that list item's
     'pseudo_code' pill (from 'list_list_items') as the value.
 
-    HEADS UP: editing an item's QC content VOIDS any prior complete/accepted
-    sign-off on it - those items reset to pending and the response lists their ids
-    under 'buyoff_cleared'. Confirm with the user before re-editing already-signed-
+    HEADS UP: changing or clearing a data value that was already filled in VOIDS
+    any prior complete/accepted sign-off on that item (filling a blank field
+    keeps it) - those items reset to pending, a notification is sent, and the
+    response lists their ids under 'buyoff_cleared'. Confirm with the user before re-editing already-signed-
     off items. Voiding a sign-off this way counts as undoing it. If the project
     requires 2FA for this sign-off, pass the user's current authenticator code
     as totp_code (ask the user for it; one code per call). One code covers the
@@ -2743,6 +2791,13 @@ def mark_map_item_complete(item_id: str, totp_code: str | None = None) -> str:
     the user is responsible for this sign-off. For several items use
     'bulk_mark_map_items_complete' (one request, one 2FA code).
 
+    Rejected while the item has an active lock (quality hold) or an open
+    reference request, or when you lack the sign-off permission (or a required
+    training) for its type. Calling it on an item that is already complete
+    RE-STAMPS it with your name and the current time, replacing the earlier
+    signer; an accepted item stays accepted. To undo, use
+    'bulk_mark_map_items_complete' with undo=true.
+
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
     result = client().post(f"/api/mapping/items/{item_id}/mark-complete/", **_totp(totp_code))
@@ -2758,6 +2813,12 @@ def mark_map_item_accepted(item_id: str, totp_code: str | None = None) -> str:
     recorded under YOUR name. Only do this with the user's explicit go-ahead -
     the user is accountable for the acceptance. For several items use
     'bulk_mark_map_items_accepted' (one request, one 2FA code).
+
+    Rejected when the item is not complete yet, has an active lock (quality
+    hold) or an open reference request, or when you lack the acceptance
+    permission (or a required training) for its type. Calling it on an item
+    that is already accepted re-stamps the acceptance with your name and the
+    current time. To undo, use 'bulk_mark_map_items_accepted' with undo=true.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -2855,7 +2916,10 @@ def bulk_mark_map_items_complete(
     (and any acceptance) is removed instead - only on the user's explicit
     request. Items the API cannot change (no permission for the type, training
     required, active lock, open reference request, missing) are skipped and
-    listed; the result shows the outcome per item.
+    listed; the result shows the outcome per item. When NO item could be
+    changed for those reasons the call fails with the reason instead. An item
+    that is already complete is re-stamped with your name and the current time
+    (replacing the earlier signer); an accepted one is left unchanged.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -2884,8 +2948,11 @@ def bulk_mark_map_items_accepted(
 
     'item_ids' is comma-separated ids or a JSON array, all in one project. With
     undo=true the acceptance is removed instead (the completion stays) - only
-    on the user's explicit request. Skipped items are listed; the result shows
-    the outcome per item.
+    on the user's explicit request. Skipped items (no permission, training
+    required, active lock, open reference request, missing) are listed; the
+    result shows the outcome per item, and when NO item could be changed the
+    call fails with the reason instead. An item that is already accepted is
+    re-stamped with your name and the current time.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -2904,7 +2971,8 @@ def bulk_mark_map_items_accepted(
 @_safe
 def list_repair_codes() -> str:
     """List the repair codes used when adding a repair to a map item: R (Repair),
-    C (Cut-out), A (Adjustment), SC (Scope Change), RW (Rework)."""
+    C (Cut-out), A (Adjustment), SC (Scope Change), RW (Rework). The set is
+    fixed - the same for every project."""
     data = client().get_all("/api/mapping/items/repair-codes/")
     return _render_list("Repair codes:", data, empty="No repair codes found.")
 
@@ -2914,8 +2982,10 @@ def list_repair_codes() -> str:
 def add_map_item_repair(item_id: str, repair_code: str) -> str:
     """Record a repair against a map item (e.g. a weld). repair_code is one of
     R, C, A, SC, RW (see 'list_repair_codes'). The repair is created as a child
-    item with a system-derived label like W1.R1; you cannot add a repair to a
-    repair."""
+    map item (its own id, status pending) with a system-derived label like W1.R1
+    that cannot be edited; you cannot add a repair to a repair. Repairs are
+    never drawn on the map or its PDF - they appear in item lists, tables and
+    exports. A notification is sent."""
     result = client().post(
         f"/api/mapping/items/{item_id}/repair/", json={"repair_code": repair_code}
     )
@@ -3090,7 +3160,7 @@ def inspect_zipmap(file_path: str) -> str:
     return "\n".join(lines)
 
 
-@_tool('Upload Zipmap')
+@_tool('Upload Zipmap', destructive=True)
 @_safe
 def upload_zipmap(
     file_path: str,
@@ -3131,9 +3201,10 @@ def upload_zipmap(
     number, so re-sending a corrected map does not leave a duplicate behind. The
     replaced drawing is retained in the audit trail, but it stops appearing in
     drawing lists - and its map items go with it. Use 'replace' only when the user
-    has asked to supersede that drawing. Replacing a drawing that carries completed
-    or accepted map items, or a human-audit stamp, removes those sign-offs from the
-    live project. If the project requires 2FA for this sign-off, pass the user's current
+    has asked to supersede that drawing (it needs permission to archive drawings;
+    without it the API answers 403 and nothing is created). Replacing a drawing
+    that carries completed or accepted map items, or a human-audit stamp, removes
+    those sign-offs from the live project. If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
 
     'extracted_data' optionally overrides the archive's extracted_data.json with a
@@ -3152,6 +3223,11 @@ def upload_zipmap(
     from extracted_data's line_number, and is written to the drawing right after
     the upload (the result says whether that worked; if not, use
     'update_drawing'). Title and drawing number come from the header only.
+
+    The whole map travels as ONE JSON request with the PNG and PDF base64-encoded
+    inside it, and the API's hosting refuses request bodies over about 32 MB (a
+    bare 413) - roughly 24 MB of image plus PDF. A zipmap without a PDF is fine:
+    the API makes a one-page PDF from the PNG.
 
     Item coordinates travel as PIXELS of the zipmap's PNG (top-left origin, y down),
     which is exactly the space QC Database maps in, so nothing is rescaled. If this
@@ -3258,7 +3334,8 @@ def upload_zipmap(
 @_safe
 def list_fillable_templates() -> str:
     """List document folders that publish a fillable PDF template (RIR, inspection
-    checklist, test report...) you can fill out and file."""
+    checklist, test report...) you can fill out and file. Each row's folder_id
+    is what the other fillable-template tools take."""
     pid = require_project()
     data = client().get_all(f"/api/documents/projects/{pid}/fillable-templates/")
     return _render_list("Fillable PDF templates:", data)
@@ -3267,8 +3344,11 @@ def list_fillable_templates() -> str:
 @_tool('Get Fillable Template', read_only=True)
 @_safe
 def get_fillable_template(folder_id: str) -> str:
-    """Read a fillable template's form fields and its project-resolved autofill
-    values, so you know what to fill in before downloading and submitting it."""
+    """Read a fillable template's form fields (name and type: text, checkbox,
+    radio, dropdown) and its autofill map resolved against the current project
+    (the value to put in each mapped field), so you know what to fill in before
+    downloading and submitting it. folder_id comes from
+    'list_fillable_templates'."""
     pid = require_project()
     return _pretty(client().get(f"/api/documents/projects/{pid}/fillable-templates/{folder_id}/"))
 
@@ -3300,11 +3380,15 @@ def submit_fillable_template(
     do_not_extract: bool = False,
     totp_code: str | None = None,
 ) -> str:
-    """Submit a filled PDF back into a template's folder as a document. Re-using a
-    file_name creates a new version of that document. Set do_not_extract=True if
-    you will supply the extracted JSON yourself. Note: filling the PDF stores the
-    signed record; to also populate structured fields, follow up with
-    'set_document_extracted_data' on the returned document.
+    """Submit a filled PDF (a real PDF, max 100 MB) into a template's folder as a
+    project document. file_name is the document's name and defaults to the
+    uploaded file's own name. If a document with that name already exists in the
+    folder, this adds a NEW VERSION of it (when you may edit that folder's
+    documents; otherwise a separate document is created) - so give a distinct
+    file_name for a separate record. The folder's AI extraction runs in the
+    background unless do_not_extract=True; set that if you will supply the
+    extracted JSON yourself with 'set_document_extracted_data' on the returned
+    document.
 
     Replacing the file of a record whose extracted data a person has audited
     overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
@@ -3334,8 +3418,9 @@ def submit_fillable_template(
 @_tool('List Form Submissions', read_only=True)
 @_safe
 def list_form_submissions(form_schema: str = "", status: str = "") -> str:
-    """List inspection-form submissions in the current project. Optionally filter
-    by a form schema id or status (draft/completed)."""
+    """List inspection-form submissions in the current project, with their field
+    data. Optionally filter by a form schema id (from 'list_form_schemas') or
+    status ('draft' or 'completed')."""
     pid = require_project()
     data = client().get_all(
         f"/api/forms/projects/{pid}/submissions/",
@@ -3356,8 +3441,9 @@ def create_form_submission(
     """Start a new inspection-form submission from a form schema id. Call
     'list_form_schemas' first to read that schema's field definitions, then pass
     'data' as an (optional) JSON object of initial field values keyed by those
-    fields. It is created as a draft; use 'complete_form_submission' to lock it
-    once finished. (Drafts are never 2FA-gated, so this tool takes no
+    fields. 'title' is optional free text and 'report_date' an optional date
+    (YYYY-MM-DD). It is created as a draft; use 'complete_form_submission' to
+    lock it once finished. (Drafts are never 2FA-gated, so this tool takes no
     totp_code.)"""
     pid = require_project()
     payload: dict[str, Any] = {"form_schema": form_schema}
@@ -3388,9 +3474,12 @@ def update_form_submission(
     report_date: str = "",
     data: str = "",
 ) -> str:
-    """Fill in (update) a draft form submission's title, report_date, and/or field
-    values. 'data' is a JSON object that replaces the submission's data. Completed
-    (locked) submissions cannot be edited."""
+    """Fill in (update) a draft form submission's title, report_date (YYYY-MM-DD),
+    and/or field values. 'data' is a JSON object that REPLACES the submission's
+    whole data - read the draft with 'get_form_submission' and send every field
+    you want kept, not only the changed ones. Blank arguments are left alone
+    (this tool cannot empty the title or date). Each change is recorded as a
+    revision. Completed (locked) submissions cannot be edited."""
     pid = require_project()
     payload: dict[str, Any] = {}
     if title:
@@ -3411,8 +3500,10 @@ def update_form_submission(
 @_safe
 def complete_form_submission(submission_id: str, totp_code: str | None = None) -> str:
     """Mark a form submission complete. Completed forms are evidence that can
-    satisfy reference requests. This locks the submission - only do it when the
-    user confirms the form is finished.
+    satisfy reference requests. This locks the submission against further
+    edits, is recorded under your name, and cannot be undone from here - only do
+    it when the user confirms the form is finished. A submission that is already
+    completed is rejected.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -3430,6 +3521,14 @@ def complete_form_submission(submission_id: str, totp_code: str | None = None) -
 # validate the vocabulary here to give callers a clear, stable set of values.
 # Remove this local check once the API enforces the same enum natively.
 _NOTE_SEVERITIES = ("severe_issue", "issue", "questionable", "neutral", "positive")
+
+
+def _one_of(name: str, value: str, allowed: tuple[str, ...]) -> str:
+    """A filter value, lower-cased, that must be one of 'allowed'."""
+    picked = (value or "").strip().lower()
+    if picked not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(allowed)} (got {value!r}).")
+    return picked
 
 
 def _check_page_url(page_url: str) -> str:
@@ -3459,8 +3558,10 @@ def create_note(
 ) -> str:
     """Create a note (observation, action item, issue) on the current project.
     Optionally make it private, set a severity, anchor it to a page_url, and
-    assign (@mention) it to a project member by their user id. severity, when
-    given, must be one of: severe_issue, issue, questionable, neutral, positive.
+    assign (@mention) it to an active project member by their user id (see
+    'list_project_members'). severity, when given, must be one of: severe_issue,
+    issue, questionable, neutral, positive (default neutral). A private note is
+    visible only to you and the person it is assigned to.
 
     'page_url' must be a RELATIVE app path starting with a single '/', e.g.
     /projects/<project_id>/drawings/<drawing_id>/ (max 500 characters).
@@ -3487,14 +3588,18 @@ def create_note(
 @_tool('List Notes', read_only=True)
 @_safe
 def list_notes(status: str = "all", mine_only: bool = False) -> str:
-    """List the notes of the current project that you can see: the public
-    notes feed, plus your own private notes (nobody else's private notes are
-    ever listed). status can be 'all' (default), 'open', or 'resolved'.
-    mine_only=True lists only the notes you wrote, public and private. Each
-    row says whether the note is open or resolved, and marks a private one."""
+    """List the notes of the current project that you can see, newest first:
+    the public notes feed, plus the private notes you wrote or were assigned
+    (@mentioned) on (no other private note is ever listed). status can be
+    'all' (default), 'open', or 'resolved'. mine_only=True lists only the
+    notes you wrote or were assigned, public and private. Each row says
+    whether the note is open or resolved, and marks a private one."""
     pid = require_project()
     # Match list_reference_requests: "all" means "no status filter", not status=all.
-    st = None if (status or "all").lower() == "all" else status
+    # The API ignores a status it does not know (it lists everything), so a
+    # value like 'Open' or 'closed' must not reach it as-is.
+    st = _one_of("status", status or "all", ("all", "open", "resolved"))
+    st = None if st == "all" else st
     # The feed is public notes only, so a private note its author had just made
     # was in no listing at all. The author's own notes come from /mine/.
     mine = client().get_all(f"/api/notes/projects/{pid}/mine/", status=st)
@@ -3523,7 +3628,11 @@ def list_notes(status: str = "all", mine_only: bool = False) -> str:
 @_tool('Resolve Note', idempotent=True)
 @_safe
 def resolve_note(note_id: str, resolution: str = "") -> str:
-    """Mark a note resolved, with an optional resolution comment."""
+    """Mark a note resolved under your name and the current time. The optional
+    'resolution' text is stored as the note's follow-up, replacing any follow-up
+    already there. Resolving an already-resolved note re-stamps it with your
+    name. There is no tool to reopen a note. A private note can be resolved only
+    by its author or the person it is assigned to."""
     pid = require_project()
     payload = {"resolution": resolution} if resolution else None
     result = client().post(f"/api/notes/projects/{pid}/{note_id}/resolve/", json=payload)
@@ -3542,8 +3651,10 @@ def list_itp_line_items(
     assigned_to: str = "",
 ) -> str:
     """List ITP (Inspection & Test Plan) line items in the current project -
-    the required inspection/test steps. Optionally filter by package id, by
-    completed / accepted (true or false), and by an assignee user id."""
+    the required inspection/test steps - every matching line with all its
+    fields, in ITP order (no paging). Optionally filter by package id, by
+    completed / accepted (true = only those that are, false = only those that
+    are not), and by an assignee user id. Deleted lines are not listed."""
     pid = require_project()
     data = client().get_all(
         f"/api/packages/projects/{pid}/itp-line-items/",
@@ -3579,11 +3690,15 @@ def create_itp_line_item(
     expected_custom_form: str = "",
     photo_required: Optional[bool] = None,
 ) -> str:
-    """Create an ITP line item under a package (the package id is required). You can
-    set the activity, inspection_frequency, acceptance_criteria, governing_standard,
-    an assignee and due_date, and the evidence requirements: expected_document_type
+    """Create an ITP line item under a package of the current project ('package'
+    is the package id, required). All other fields are optional: the activity
+    (activity_description, activity_code), inspection_frequency,
+    acceptance_criteria and governing_standard are free text; assigned_to is the
+    user id of an active project member (an assignment notification is sent);
+    due_date is YYYY-MM-DD. The evidence requirements are expected_document_type
     (a document folder id), expected_custom_form (a form schema id), and
-    photo_required."""
+    photo_required - when true the line cannot be completed until a photo is
+    attached to it."""
     pid = require_project()
     payload: dict[str, Any] = {"package": package}
     if activity_description:
@@ -3627,8 +3742,13 @@ def update_itp_line_item(
 ) -> str:
     """Update an ITP line item's editable fields (activity, assignee, due date, and
     the evidence requirements expected_document_type, expected_custom_form, and
-    photo_required). Only the fields you supply are changed. This does not mark it
-    complete or accepted - use the dedicated buy-off tools for that."""
+    photo_required; same formats as 'create_itp_line_item'). Only the fields you
+    supply are changed, and a blank argument is left alone - this tool cannot
+    empty a field (unassign, drop a due date or an evidence requirement), move
+    the line to another package or reorder it; do that in the web app. A new
+    assignee gets a notification. A line under an active lock (quality hold)
+    cannot be edited. This does not mark it complete or accepted and does not
+    touch an existing sign-off - use the dedicated buy-off tools for that."""
     pid = require_project()
     payload: dict[str, Any] = {}
     if activity_description:
@@ -3667,6 +3787,12 @@ def mark_itp_complete(item_id: str, totp_code: str | None = None) -> str:
     responsible for the sign-off. For several lines use 'bulk_mark_itp_complete'
     (one request, one 2FA code).
 
+    Rejected while the line has an active lock (quality hold), an open reference
+    request, or a required photo that is not attached yet. Calling it on a line
+    that is already complete RE-STAMPS it with your name and the current time,
+    replacing the earlier signer. To undo, use 'bulk_mark_itp_complete' with
+    undo=true.
+
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
     pid = require_project()
@@ -3682,6 +3808,12 @@ def mark_itp_accepted(item_id: str, totp_code: str | None = None) -> str:
     """Mark an ITP line item accepted (must already be complete). This is a buy-off
     recorded under YOUR name. Only do this with the user's explicit go-ahead.
     For several lines use 'bulk_mark_itp_accepted' (one request, one 2FA code).
+
+    Rejected when the line is not complete yet, or has an active lock (quality
+    hold), an open reference request, or a required photo that is missing.
+    Calling it on a line that is already accepted re-stamps the acceptance with
+    your name and the current time. To undo, use 'bulk_mark_itp_accepted' with
+    undo=true.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call)."""
@@ -3743,7 +3875,9 @@ def bulk_mark_itp_complete(item_ids: str, undo: bool = False, totp_code: str | N
     (and any acceptance) is removed instead - only on the user's explicit
     request. The result lists each line as changed, skipped (lock, open
     reference request, missing required photo - with the reason) or unchanged
-    (already complete).
+    (already complete - unlike 'mark_itp_complete', a batch never re-signs a
+    line someone already signed). When every line is skipped the call fails
+    with the reason instead.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -3764,7 +3898,9 @@ def bulk_mark_itp_accepted(item_ids: str, undo: bool = False, totp_code: str | N
     of this project, else nothing is written. Lines not yet complete are
     skipped. With undo=true the acceptance is removed instead - only on the
     user's explicit request. The result lists each line as changed, skipped
-    (with the reason) or unchanged (already accepted).
+    (not complete, lock, open reference request, missing required photo - with
+    the reason) or unchanged (already accepted; it is not re-signed). When
+    every line is skipped the call fails with the reason instead.
 
     If the project requires 2FA for this sign-off, pass the user's current
     authenticator code as totp_code (ask the user for it; one code per call).
@@ -3870,14 +4006,15 @@ def list_locks(status: str = "", item_type: str = "", item_id: str = "") -> str:
     always safe. Optionally filter by status ('locked' for active holds still
     blocking turn-in, 'unlocked' for cleared ones kept on record, or 'all'), and/or
     narrow to one item by giving item_type ('map_item' or 'itp_line_item') together
-    with that item's item_id. A 'locked' hold means that item cannot be turned in
+    with that item's item_id (item_type alone filters nothing). A 'locked' hold means that item cannot be turned in
     until an authorized inspector clears it - do not clear one on your own. Locks
     that were withdrawn ('delete_lock') are not listed here; they stay in the audit
     trail only."""
     pid = require_project()
     params: dict[str, Any] = {}
     if status:
-        params["status"] = status
+        # The API lists every lock for a status it does not know ('Locked').
+        params["status"] = _one_of("status", status, ("all", "locked", "unlocked"))
     if item_id:
         it = _check_lock_item_type(item_type)
         params[it] = item_id  # -> ?map_item=<id> or ?itp_line_item=<id>
@@ -3913,8 +4050,8 @@ def add_lock(
     witness/hold point (fit-up inspection, tack-up inspection, weld-area cleanliness
     check, FME inspection, final-closure inspection, boiler-tube FME sponge-in/
     sponge-out, etc.). Once placed, the item is FROZEN until an authorized
-    inspector clears the hold: regular users CANNOT turn it in (mark complete) or
-    accept it, and NOBODY can edit or delete it through any write path
+    inspector clears the hold: NOBODY can turn it in (mark complete), accept it,
+    or undo those sign-offs, and NOBODY can edit or delete it through any write path
     ('update_map_item', 'bulk_update_map_items', delete) - those calls are
     rejected with the lock message. This is a real-world quality gate, not a
     security or access control.
@@ -3930,8 +4067,9 @@ def add_lock(
     one. 'item_type' is 'map_item' or 'itp_line_item' and 'item_id' is that item's id
     (it must be in the current project). Optionally assign the hold to a project member (assigned_to =
     their user id) and/or a user type (assigned_user_type = a user type id) - those
-    are who is expected to perform the inspection. Only one active lock of a given
-    type may exist on an item; placing a duplicate is rejected."""
+    are who is expected to perform the inspection (a notification is sent). Only
+    one active lock of a given type may exist on an item; placing a duplicate is
+    rejected. You also need the project's permission to place that lock type."""
     pid = require_project()
     _check_lock_item_type(item_type)
     payload: dict[str, Any] = {
@@ -3978,15 +4116,17 @@ def unlock_lock(lock_id: str, totp_code: str | None = None) -> str:
     )
 
 
-@_tool('Assign Lock')
+@_tool('Assign Lock', destructive=True, idempotent=True)
 @_safe
 def assign_lock(lock_id: str, assigned_to: str = "", assigned_user_type: str = "") -> str:
     """Set who a quality-hold lock is assigned to - the person/user type expected to
     perform the inspection at this hold point. The lock's assignment becomes exactly
     what you supply: give assigned_to (a project member's user id) and/or
     assigned_user_type (a user type id). Anything you leave blank is CLEARED, so call
-    with both blank to unassign the lock entirely. This changes assignment only - it
-    does not unlock or delete the hold.
+    with both blank to unassign the lock entirely - so to change only one of the
+    two, read the lock with 'get_lock' and pass the other one again. This changes
+    assignment only - it does not unlock or delete the hold. A notification is
+    sent. Allowed only if the API permits you (see can_reassign on 'get_lock').
 
     Reassigning changes who is responsible for a witness point, so do it ONLY when
     the lock's owner/author or an authorized inspector/admin explicitly asks. Do not

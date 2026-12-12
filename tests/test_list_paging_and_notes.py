@@ -204,4 +204,5 @@ def test_no_notes(calls):
 def test_the_description_says_whose_private_notes_are_listed():
     tools = {t.name: t for t in server.mcp._tool_manager.list_tools()}
     text = tools["list_notes"].description
-    assert "your own private notes" in text and "nobody else's" in text
+    # Corrected in the audit: /mine/ also returns notes assigned to the caller.
+    assert "private notes you wrote or were assigned" in text and "no other private note" in text
