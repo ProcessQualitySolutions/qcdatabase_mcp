@@ -903,9 +903,11 @@ def _safe(fn):
 @_tool('Log In')
 @_safe
 def login() -> str:
-    """Sign in to QC Database. Opens your web browser so you can log in and pick
-    which organization (company workspace) to connect. Do this once; the
-    connection is then remembered. You choose the project separately with
+    """Sign in to QC Database. On the local (stdio) server this opens your web
+    browser so you can log in and pick which organization (company workspace)
+    to connect; do it once and the connection is remembered. On the hosted
+    server you are already signed in through your MCP client, so this changes
+    nothing and only says so. You choose the project separately with
     'set_project'."""
     if hosted.hosted_enabled():
         # Reaching this tool already requires a validated bearer token.
@@ -929,7 +931,9 @@ def login() -> str:
 @_tool('Log Out', idempotent=True)
 @_safe
 def logout() -> str:
-    """Sign out and forget the saved login on this computer."""
+    """Sign out and forget the saved login on this computer (local stdio
+    server). On the hosted server this changes nothing: it only explains that
+    you sign out by disconnecting QC Database in your MCP client."""
     if hosted.hosted_enabled():
         return (
             "On this hosted server, signing out is handled by your MCP client - "
@@ -976,8 +980,10 @@ def whoami() -> str:
 @_tool('List Tenants', read_only=True)
 @_safe
 def list_tenants() -> str:
-    """List the organizations (tenants) your account belongs to. Your login is
-    pinned to one of them, chosen at sign-in."""
+    """Show the organization (tenant) this login is pinned to: its id, name,
+    slug and website. A login is pinned to one organization, chosen at sign-in,
+    so this returns only that one even when your account belongs to several;
+    sign in again to work in another."""
     data = client().get_all("/api/tenants/")
     return _render_list("Organizations you can access:", data)
 
@@ -985,8 +991,11 @@ def list_tenants() -> str:
 @_tool('List Projects', read_only=True)
 @_safe
 def list_projects(search: str = "") -> str:
-    """List the projects in your connected organization. Optionally filter by a
-    search term (name, code, client, etc.)."""
+    """List the projects you can open in your connected organization: the ones
+    you are a member of (all of them for a workspace admin). Optionally filter
+    by a search term matched against the project name, code and client name.
+    Archived projects are not listed, and neither is a project that requires
+    2FA while your account has no authenticator set up."""
     data = client().get_all("/api/projects/", search=search or None)
     return _render_list("Projects:", data, empty="No projects found.")
 
@@ -997,7 +1006,8 @@ def set_project(project_id: str = "", name_or_code: str = "") -> str:
     """Choose the project to work in for the rest of this session. Almost every
     other tool uses it, so set it before doing anything else. Give either the
     exact project_id, or a name_or_code to search for (it must match exactly one
-    project)."""
+    project; if several match, they are listed and nothing is set). An archived
+    project is not found by name_or_code: give its project_id."""
     c = client()
     if not project_id and not name_or_code:
         return "Give a project_id, or a name_or_code to search for. Use 'list_projects' to browse."
@@ -1061,8 +1071,10 @@ def update_project(
     fields you supply are changed; blank arguments are left alone. status is
     planning/active/on_hold/completed/archived; dates are YYYY-MM-DD. To empty a
     field, name it in 'clear' (comma separated): description, client_name,
-    location, start_date, end_date. Project settings and permissions stay in the
-    web app's Project Admin. Usually needs project admin rights."""
+    location, start_date, end_date. Setting status to archived archives the
+    project: it drops out of 'list_projects' but stays readable by id. Project
+    settings and permissions stay in the web app's Project Admin. Needs project
+    admin rights (a Project Admin of the project, or a workspace admin)."""
     c = client()
     pid = project_id or require_project()
     payload = _update_payload(
@@ -1084,8 +1096,9 @@ def update_project(
 @_tool('List Project Members', read_only=True)
 @_safe
 def list_project_members() -> str:
-    """List the active members of the current project (use their ids when
-    assigning notes or reference requests)."""
+    """List the active members of the current project: each one's user id,
+    name, email and project role. Use the ids as assignee values (jobs,
+    packages, notes, reference requests)."""
     pid = require_project()
     data = client().get_all(f"/api/projects/{pid}/users/")
     return _render_list("Project members:", data)
@@ -1122,8 +1135,10 @@ def list_list_items(list_id: str) -> str:
 def create_list_item(list_id: str, name: str, status: str = "", data: str = "") -> str:
     """Add an entry to a controlled-vocabulary list (e.g. a new welder or material).
     'name' is required and must not contain a pipe (|). Optionally set a status
-    (active/inactive/compliant/non-compliant) and 'data', a JSON object of the
-    list's field values."""
+    (active/inactive/compliant/non-compliant; default active) and 'data', a JSON
+    object of the list's field values (see the field schema in
+    'list_list_items'; it is stored as given, not checked against that schema).
+    Raises a 'list item created' notification in the project."""
     pid = require_project()
     payload: dict[str, Any] = {"name": name}
     if status:
@@ -1139,7 +1154,9 @@ def create_list_item(list_id: str, name: str, status: str = "", data: str = "") 
 def update_list_item(item_id: str, name: str = "", status: str = "", data: str = "") -> str:
     """Update a controlled-vocabulary list entry. Supply any of name, status, and
     'data' (a JSON object merged into the item's existing data - supplied keys
-    overwrite, untouched keys are kept). A supplied name must not contain a pipe (|)."""
+    overwrite, untouched keys are kept, and a key cannot be removed). status is
+    active/inactive/compliant/non-compliant. A supplied name must not contain a
+    pipe (|)."""
     pid = require_project()
     payload: dict[str, Any] = {}
     if name:
@@ -1162,7 +1179,8 @@ def delete_list_item(item_id: str) -> str:
     This is a SOFT delete: the entry stops appearing in list reads, but the record
     itself is kept (stamped with who removed it and when), so anything that already
     cites it stays traceable. Nothing is erased from the database - but the pill for
-    this value can no longer be picked, so confirm with the user first."""
+    this value can no longer be picked, and no tool or API call restores it, so
+    confirm with the user first."""
     pid = require_project()
     client().delete(f"/api/lists/projects/{pid}/items/{item_id}/delete/")
     return (
@@ -1223,7 +1241,9 @@ def get_map_item_schema(schema_id: str) -> str:
     with its type and options. Use it after 'list_map_item_schemas' when you need
     more than the field names: which values a field accepts, which fields are
     required, and which are backed by a controlled list (write those with the list
-    item's 'pseudo_code' pill from 'list_list_items', not free text).
+    item's 'pseudo_code' pill from 'list_list_items', not free text). The record
+    also gives the shape in effect for this project ('effective_shape': flag or
+    rectangle), the project's numbering settings and its list columns.
 
     Read this before mapping a source system's fields onto QC Database - a PCF or
     .weldb export, or the item types inside a .zipmap - so each source value lands
@@ -1237,7 +1257,10 @@ def get_map_item_schema(schema_id: str) -> str:
 def list_document_folders() -> str:
     """List the document folders (document types) and their extraction schemas -
     e.g. an 'MTR' folder that extracts heat number and material grade. Use a
-    folder id when uploading a document so it is filed and extracted correctly."""
+    folder id when uploading a document so it is filed and extracted correctly.
+    Folders belong to the organization, so every project shows the same ones,
+    inactive folders included ('is_active' false): an upload naming an inactive
+    folder is left unfiled."""
     pid = require_project()
     data = client().get_all(f"/api/projects/{pid}/schemas/documents/")
     # The schemas are the field definitions a caller builds payloads from, so
@@ -1297,8 +1320,9 @@ def get_large_format_drawing_schema() -> str:
 @_safe
 def list_jobs(status: str = "", search: str = "") -> str:
     """List the jobs (work orders) in the current project. Optionally filter by
-    status (draft/active/in_progress/review/completed/cancelled) or a search term.
-    Jobs group the test packages that make up the project's scope."""
+    status (draft/active/in_progress/review/completed/cancelled) or a search term
+    (matched against name, code, PO number and WO number). Archived jobs are not
+    listed. Jobs group the test packages that make up the project's scope."""
     pid = require_project()
     data = client().get_all(
         "/api/jobs/", project=pid, status=status or None, search=search or None
@@ -1321,10 +1345,12 @@ def create_job(
     due_date: str = "",
 ) -> str:
     """Create a job (work order) in the current project. 'name' and 'code' are
-    required. Optionally set a description, status
-    (draft/active/in_progress/review/completed/cancelled), an assignee user id,
-    po_number, wo_number, priority (low/medium/high), and start_date / due_date
-    (YYYY-MM-DD)."""
+    required; the code must be unique in the project (an archived job keeps
+    its code). Optionally set a description, status
+    (draft/active/in_progress/review/completed/cancelled; default draft),
+    assigned_to (the user id of a project member, from 'list_project_members'),
+    po_number, wo_number, priority (low/medium/high; default medium), and
+    start_date / due_date (YYYY-MM-DD). Needs project admin rights."""
     pid = require_project()
     payload: dict[str, Any] = {"project": pid, "name": name, "code": code}
     payload.update(_update_payload(
@@ -1360,7 +1386,8 @@ def update_job(
     'metadata' is a JSON object merged into the job's existing metadata
     (supplied keys overwrite, a key set to null is removed, others are kept).
     To empty a field, name it in 'clear' (comma separated): description,
-    po_number, wo_number, start_date, due_date, assigned_to."""
+    po_number, wo_number, start_date, due_date, assigned_to. assigned_to is the
+    user id of a project member. Needs project admin rights."""
     path = f"/api/jobs/{job_id}/"
     payload = _update_payload(
         {"name": name, "code": code, "description": description, "status": status,
@@ -1386,7 +1413,10 @@ def update_job(
 def list_packages(job: str = "", status: str = "", package_type: str = "", search: str = "") -> str:
     """List the test packages in the current project. Optionally filter by job id,
     status (draft/open/in_progress/testing/completed/rejected), package_type
-    (hydro_test/pneumatic_test/weld_map/nde/turnover/custom), or a search term."""
+    (a type code: by default hydro_test/pneumatic_test/weld_map/nde/pwht/
+    insulation/painting/turnover/custom, but an organization can define its own
+    codes instead - read them off existing packages), or a search term (matched
+    against name and code). Archived packages are not listed."""
     pid = require_project()
     data = client().get_all(
         "/api/packages/",
@@ -1448,12 +1478,19 @@ def create_package(
     pcf_north_axis: str = "",
 ) -> str:
     """Create a test package under a job in the current project. 'job', 'name' and
-    'code' are required. Optionally set package_type (hydro_test/pneumatic_test/
-    weld_map/nde/turnover/custom), a description, test parameters (test_pressure,
-    test_medium), a governing line_spec id, an assignee user id, status
-    (draft/open/in_progress/testing/completed/rejected), metadata (a JSON object),
-    and the PCF isometric north settings: pcf_north_indicator_on and
-    pcf_north_axis (Y/X/Y-decreasing/X-decreasing).
+    'code' are required ('job' is a job id of this project). Optionally set
+    package_type (default custom), a description, test parameters
+    (test_pressure, test_medium), a governing line_spec id, assigned_to (the
+    user id of a project member; they are notified), status
+    (draft/open/in_progress/testing/completed/rejected; default draft), metadata
+    (a JSON object), and the PCF isometric north settings:
+    pcf_north_indicator_on and pcf_north_axis (Y/X/Y-decreasing/X-decreasing).
+
+    'package_type' is a type code. The built-in codes are hydro_test/
+    pneumatic_test/weld_map/nde/pwht/insulation/painting/turnover/custom, but an
+    organization can replace them with its own; the API stores whatever code
+    you send without checking it, so copy the code from an existing package
+    ('list_packages') rather than inventing one.
 
     'test_pressure' is a bare NUMBER with no units (e.g. 150 or 150.5; at most
     8 digits and 2 decimals). The API stores only the number and records no
@@ -1494,8 +1531,12 @@ def update_package(
 ) -> str:
     """Update a test package. Only the fields you supply are changed; blank
     arguments are left alone. status is draft/open/in_progress/testing/
-    completed/rejected; package_type is hydro_test/pneumatic_test/weld_map/nde/
-    turnover/custom; pcf_north_axis is Y/X/Y-decreasing/X-decreasing.
+    completed/rejected; package_type is a type code (built in: hydro_test/
+    pneumatic_test/weld_map/nde/pwht/insulation/painting/turnover/custom, or
+    the organization's own codes - it is stored unchecked, so copy one from an
+    existing package); pcf_north_axis is Y/X/Y-decreasing/X-decreasing.
+    assigned_to is the user id of a project member. Changing the status or the
+    assignee sends a notification.
     'metadata' is a JSON object merged into the package's existing metadata
     (supplied keys overwrite, a key set to null is removed, others are kept).
     To empty a field, name it in 'clear' (comma separated): description,
@@ -1532,7 +1573,10 @@ def update_package(
 @_safe
 def list_line_specs(status: str = "", search: str = "") -> str:
     """List the line specifications (per-line requirement sets) in the current
-    project. Optionally filter by status (active/archived) or a search term."""
+    project. Optionally filter by status (active/archived) or a search term
+    (matched against the name). Each row has the id, name, status and the counts
+    of attached documents and of packages using it; the requirements text and
+    the attached document ids are NOT included, and no tool reads them."""
     pid = require_project()
     data = client().get_all(
         "/api/line-specs/", project=pid, status=status or None, search=search or None
@@ -1544,7 +1588,8 @@ def list_line_specs(status: str = "", search: str = "") -> str:
 @_safe
 def create_line_spec(name: str, requirements: str = "", status: str = "") -> str:
     """Create a line specification in the current project. 'name' is required;
-    optionally provide the requirements text and a status (active/archived)."""
+    optionally provide the requirements text and a status (active/archived;
+    default active). Needs project admin rights."""
     pid = require_project()
     payload: dict[str, Any] = {"project": pid, "name": name}
     if requirements:
@@ -1578,9 +1623,10 @@ def update_line_spec(line_spec_id: str, name: str = "", requirements: str = "",
 def attach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
     """Attach documents (spec books, standards, procedures) to a line
     specification. 'document_ids' is comma separated or a JSON array of
-    document ids in the line spec's project; ids from other projects are
-    ignored and already attached ones are left as they are. Needs project
-    admin rights."""
+    document ids in the line spec's project (at most 200 per call); ids from
+    other projects are ignored and already attached ones are left as they are.
+    The count reported is the documents of this project among the ids, already
+    attached ones included. Needs project admin rights."""
     ids = _document_ids_arg(document_ids)
     result = client().post(f"/api/line-specs/{line_spec_id}/attach-documents/",
                            json={"document_ids": ids})
@@ -1592,8 +1638,9 @@ def attach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
 @_safe
 def detach_line_spec_documents(line_spec_id: str, document_ids: str) -> str:
     """Detach documents from a line specification (the documents themselves
-    are not touched). 'document_ids' is comma separated or a JSON array; ids
-    that are not attached are ignored. Needs project admin rights."""
+    are not touched). 'document_ids' is comma separated or a JSON array (at
+    most 200 per call); ids that are not attached are ignored. Needs project
+    admin rights."""
     ids = _document_ids_arg(document_ids)
     result = client().post(f"/api/line-specs/{line_spec_id}/detach-documents/",
                            json={"document_ids": ids})
@@ -1608,9 +1655,10 @@ def generate_line_spec_requirements(line_spec_id: str) -> str:
     extracted data of its attached documents: a numbered plain-text list
     (testing, acceptance criteria, materials, compliance). The draft is NOT
     saved: show it to the user, and save the version they approve with
-    'update_line_spec' (requirements=...). Fails when no attached document has
-    extracted data, or when AI is off for the workspace. Needs project admin
-    rights."""
+    'update_line_spec' (requirements=...). Each call runs a cloud AI model and
+    is recorded as AI usage for the organization. Fails when no attached
+    document has extracted data, or when AI is off for the organization. Needs
+    project admin rights."""
     result = client().post(f"/api/line-specs/{line_spec_id}/generate-requirements/")
     text = result.get("requirements") if isinstance(result, dict) else None
     if not text:
@@ -1684,9 +1732,19 @@ def upload_document(
     file_path: str, folder_id: str = "", do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
     """Upload a record (MTR, NDE report, certificate, procedure, etc.) to the
-    current project. Optionally file it under a document folder id (recommended,
-    so the right extraction schema runs). Set do_not_extract=True if you will
-    supply the extracted data yourself with 'set_document_extracted_data'.
+    current project. The file must be a PDF, JPEG, PNG, WebP, DOCX, XLSX, CSV or
+    text file of at most 100 MB (checked from its bytes, not its extension);
+    anything else is refused. Optionally file it under a document folder id
+    from 'list_document_folders' (recommended: server-side AI extraction only
+    runs for a document filed in a folder that has an extraction schema; an
+    unknown or inactive folder id is ignored and the document is left
+    unfiled). Extraction starts in the background, so the document reads
+    'processing' until it is 'ready'. Set do_not_extract=True to skip it if you
+    will supply the extracted data yourself with 'set_document_extracted_data'.
+
+    'file_path' is the file's path on your computer (local stdio server). On
+    the hosted server call 'begin_upload' first, send the bytes with
+    'put_upload', and pass the returned handle as file_path.
 
     Before calling this, check whether it is a new revision of a document
     already in the project - use 'list_documents' or 'semantic_search'
@@ -1695,8 +1753,10 @@ def upload_document(
     (which archives the old file and its extracted data) rather than creating a
     duplicate document.
 
-    Uploading a file with the same name as an existing document in the folder
-    becomes a new version of it.
+    Uploading a file with the same name as an existing document in the same
+    folder (or both unfiled) becomes a new version of that document, provided
+    you may edit documents in that folder; otherwise it is added as a separate
+    document.
 
     Replacing the file of a record whose extracted data a person has audited
     overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
@@ -1717,13 +1777,24 @@ def upload_document(
         )
     finally:
         fh.close()
+    # The API answers 201 with an empty 'documents' list when it skipped the
+    # file (wrong type, or over the size limit): that is not an upload.
+    if isinstance(result, dict) and result.get("documents") == []:
+        raise ValueError(
+            f"'{name}' was NOT uploaded: QC Database rejected the file. A document "
+            "must be a PDF, JPEG, PNG, WebP, DOCX, XLSX, CSV or text file of at "
+            "most 100 MB (the type is read from the file's bytes, not its name)."
+        )
     return f"Uploaded '{name}'.\n\n{_pretty(result)}"
 
 
 @_tool('Get Document', read_only=True)
 @_safe
 def get_document(document_id: str) -> str:
-    """Get one document's details, including its AI-extracted structured data."""
+    """Get one document's full record: title, status, folder, file name, size,
+    type and checksum, job / package links, report date, tags, metadata, and
+    its extracted data (AI-extracted or submitted). A deleted (archived)
+    document is not found here until it is restored."""
     return _pretty(client().get(f"/api/documents/{document_id}/"))
 
 
@@ -1732,10 +1803,18 @@ def get_document(document_id: str) -> str:
 def set_document_extracted_data(
     document_id: str, extracted_data: str, totp_code: str | None = None
 ) -> str:
-    """Write structured fields back onto a document (used after you run your own
-    'bring your own AI' extraction). 'extracted_data' is a JSON object string
-    matching the folder's schema - call 'list_document_folders' to see each
-    folder's extraction schema (the field names to use as keys here).
+    """Replace a document's extracted data (used after you run your own 'bring
+    your own AI' extraction, or to correct it). 'extracted_data' is a JSON
+    object string matching the folder's schema - call 'list_document_folders'
+    to see each folder's extraction schema (the field names to use as keys
+    here). It REPLACES the whole stored object, it is not merged: send every
+    field you want kept (read the current data with 'get_document'). Unknown
+    fields and wrong types are rejected; missing or blank values are allowed
+    unless the field is required.
+
+    Side effects: the change is recorded in the document's history, the
+    project's lists are auto-populated from the new data (e.g. heat numbers,
+    welders) as after an AI extraction, and a notification is raised.
 
     Saving over data that a person has audited clears that human-audit sign-off.
     If the project requires 2FA for this sign-off, pass the user's current
@@ -1753,9 +1832,18 @@ def upload_document_version(
     document_id: str, file_path: str, do_not_extract: bool = False, totp_code: str | None = None
 ) -> str:
     """Upload a new revision of an existing document. The current file and its
-    extracted data are archived as a prior version and the new file is swapped in.
-    Set do_not_extract=True to skip server-side extraction and supply your own
-    data afterwards with 'set_document_extracted_data'.
+    extracted data are archived as a prior version, the new file is swapped in
+    and the version number goes up by one. The file must be a PDF, JPEG, PNG,
+    WebP, DOCX, XLSX, CSV or text file of at most 100 MB. Server-side AI
+    extraction then runs again on the new file (when its folder has an
+    extraction schema); set do_not_extract=True to skip it and supply your own
+    data afterwards with 'set_document_extracted_data'. Needs project
+    membership; a Viewer / Field member also needs the Edit permission on the
+    document's folder.
+
+    'file_path' is the file's path on your computer (local stdio server). On
+    the hosted server call 'begin_upload' first, send the bytes with
+    'put_upload', and pass the returned handle as file_path.
 
     Replacing the file of a record whose extracted data a person has audited
     overwrites signed-off data. If the project requires 2FA for this sign-off, pass the user's current
@@ -1909,8 +1997,10 @@ def get_document_history(document_id: str, page: int = 1, page_size: int = 25) -
     """Get a document's change history, newest first: each entry has the
     action, source (web, API, AI...), who made it, when, and changed_fields (a
     diff against the previous entry); 'snapshot' holds the full record state
-    after that change. Pages hold up to 200 entries ('page_size', default 25);
-    'count' and 'next' tell you whether there are more pages. Read only."""
+    after that change. Pages hold up to 200 entries ('page_size', default 25;
+    'page' starts at 1); 'count' and 'next' tell you whether there are more
+    pages. A deleted (archived) document is not found here until it is
+    restored. Read only."""
     page_size = max(1, min(int(page_size or 25), 200))
     result = client().get(
         f"/api/documents/{document_id}/history/", page=max(1, int(page or 1)), page_size=page_size
@@ -1942,8 +2032,11 @@ def list_drawings(
     status, type, package, dates). Pass page=2 and so on for more, page=0 for
     every drawing at once, and detail=True for every field of each one (large,
     it includes the extracted data: use it with filters, or use 'get_drawing').
-    Optionally filter by drawing_type, status, a search term
-    (title, drawing number or line number), a job id, a package id, or
+    Optionally filter by drawing_type (isometric/plan/elevation/detail/pid/
+    other), status (uploaded/processing/extracting/ready/mapped/approved/
+    rejected), a search term (title, drawing number or line number), a job id
+    (drawings linked to the job directly or through one of its packages), a
+    package id, or
     'updated_since': an ISO 8601 date-time such as 2026-10-01T00:00:00Z that
     returns only drawings written at or after it (any write counts, including
     extraction, rescans, revisions and file swaps). With updated_since the list
@@ -2007,10 +2100,13 @@ def update_drawing(
 
     Omit a field to leave it unchanged. An empty drawing_number, line_number, or
     sheet_number clears that field. Title and revision must be nonblank when
-    supplied.
+    supplied. Limits: drawing_number and line_number 100 characters, title 255,
+    sheet_number and revision 20. On a drawing that has extracted data, each
+    value you set is also copied into that data (revision as
+    'revision_number'), so the two stay in step.
 
     Changing these values on a drawing whose extracted data a person has audited
-    alters signed-off data. If the project requires 2FA for this sign-off, pass
+    alters signed-off data and clears that human-audit sign-off. If the project requires 2FA for this sign-off, pass
     the user's current authenticator code as totp_code (ask the user for it; one code per call).
     """
     pid = require_project()
@@ -2074,6 +2170,8 @@ def move_drawing_to_package(drawing_id: str, destination_package_id: str) -> str
     no upload, duplication, metadata edit, package removal, or project transfer.
     This is NOT placement of package tags on a large-format drawing (LFD).
     Already-assigned drawings return their current record without a write.
+    The move is refused when the package's type allows only some map item
+    types and the drawing holds items of another type.
     """
     pid = require_project()
     ids = {}
