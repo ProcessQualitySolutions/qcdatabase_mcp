@@ -5635,7 +5635,8 @@ def create_training(title: str, scope: str = "tenant", project_id: str = "", ide
     You become its single owner, the only person who can upload versions until
     one passes the security review.
 
-    scope='tenant' (company-wide; CSAs) or 'project' with project_id (Project Admins).
+    scope='tenant' (company-wide; CSAs and Training Authors) or 'project' with
+    project_id (that project's Project Admins and Training Authors, and CSAs).
     Pass idea_brief (markdown: topic, objectives, audience, concept, must-cover
     points) and no bundle to create an IDEA row that a builder can pick up later.
     type is 'game' (scored: leaderboards) or 'presentation' (NOT a
@@ -5665,13 +5666,16 @@ def create_training(title: str, scope: str = "tenant", project_id: str = "", ide
 @_trainings
 def list_trainings(scope: str = "", project_id: str = "", status: str = "", owned_by_me: bool = False) -> str:
     """List Trainings you can see: status (idea, draft, published, delisted,
-    archived), owner, versions and the current policy revision. A training with
-    no reviewed version is listed only for its owner and uploaders. Filter by
-    scope ('tenant' or 'project' + project_id), status, or owned_by_me=True."""
+    archived), owner, type, the published version id and the current policy
+    revision, sorted by title (every page is fetched). The versions themselves
+    are in 'get_training'. A training with no reviewed version is listed only
+    for its owner and uploaders. Filter by scope ('tenant' or 'project' +
+    project_id), status, or owned_by_me=True."""
     params = _training_scope_params(scope, project_id)
-    payload = client().get("/api/trainings/", status=status or None,
-                           owned_by_me="true" if owned_by_me else None, **params)
-    items = payload.get("results", payload) if isinstance(payload, dict) else payload
+    # The API pages this list (25 a page); a tool with no page parameter must
+    # follow 'next' or it silently shows only the first 25.
+    items = client().get_all("/api/trainings/", status=status or None,
+                             owned_by_me="true" if owned_by_me else None, **params)
     return _render_list("Trainings:", items if isinstance(items, list) else [], "No trainings found.")
 
 
@@ -5713,7 +5717,8 @@ def get_training_idea(training_id: str) -> str:
 @_safe
 @_trainings
 def get_training_policy(training_id: str, save_path: str = "") -> Any:
-    """ADMIN-ONLY. Download the Training's policy PDF: the real policy the
+    """ADMIN-ONLY (CSAs and the project's Project Admins; also the PQS builder
+    of an in-progress build). Download the Training's current policy PDF: the real policy the
     training and every graded quiz question must be grounded in (cite sections in
     each question's policyRef). Never copy the PDF into the bundle; learners open
     it from QC Database.
@@ -5765,8 +5770,9 @@ def upload_training_thumbnail(training_id: str, file_path: str = "", remove: boo
     (never SVG), 5 MB at most and at least 320 x 180. QC Database crops it to
     16:9 around the centre and keeps its own 960 x 540 JPEG, so a 1280 x 720
     picture with nothing important at the edges fits best. Uploading again
-    replaces it; pass remove=True (and no file) to take it off. Allowed for the
-    owner, the project's admins and CSAs. The thumbnail is separate from the
+    replaces it (at most 20 changes a day per training); pass remove=True (and
+    no file) to take it off. Allowed for the owner, the project's admins and
+    CSAs; not on an archived training. The thumbnail is separate from the
     bundle: it needs no review and costs nothing.
 
     On the hosted server, 'file_path' is the handle from 'begin_upload'."""
@@ -5793,7 +5799,8 @@ def upload_training_thumbnail(training_id: str, file_path: str = "", remove: boo
 def get_training_authoring_guide(part: str = "quickstart") -> str:
     """Read the spec for building a Training, in parts so you load only what you
     need: quickstart, design, mobile, multiplayer, limits, review, publish. Start
-    with quickstart. There is nothing to install: start from
+    with quickstart. For Training Authors, Project Admins and CSAs. There is
+    nothing to install: start from
     'get_training_template', upload a free private version and play it on a phone;
     only submitting it for review costs $25."""
     payload = client().get("/api/trainings/authoring-guide/", part=part or "quickstart")
@@ -5813,7 +5820,8 @@ def get_training_authoring_guide(part: str = "quickstart") -> str:
 def get_training_template(name: str = "", folder: str = "") -> Any:
     """Get a starting template for a Training bundle, with marked GAME regions to
     fill in. Without 'name' this lists the templates (solo-2d, presentation).
-    Start new trainings from a template, not a blank file.
+    Start new trainings from a template, not a blank file. For Training
+    Authors, Project Admins and CSAs.
 
     On the local server pass 'folder' (a new or empty folder) and the template is
     unpacked there; otherwise the zip is saved as '<name>.zip'. On the hosted
@@ -5848,7 +5856,8 @@ def get_training_template(name: str = "", folder: str = "") -> Any:
 @_safe
 @_trainings
 def download_training_version(training_id: str, version_id: str, folder: str = "") -> Any:
-    """Download every file of a version that PASSED the security review, as a zip:
+    """Download every file of a version that PASSED the security review (with or
+    without warnings), as a zip:
     how a co-developer starts a change. Never start from someone else's
     unreviewed files (they can't be downloaded). Allowed for anyone who may
     upload to the training: the owner, plus CSAs and Project Admins once it has
@@ -5873,7 +5882,9 @@ def validate_training_bundle(training_id: str, folder_path: str = "", files: str
     """FREE quick check of a training bundle's file list and redline.json against
     the upload limits and manifest rules. Sends paths, sizes and hashes - never
     file contents. The full pre-checks (the content scan) run when you upload a
-    private version with 'upload_training_version', which is also free.
+    private version with 'upload_training_version', which is also free. Nothing
+    is stored, but it is for people who may upload to the training and the API
+    asks for the trainings:write scope.
 
     On the local server pass folder_path and the manifest is computed for you.
     Otherwise pass files as a JSON array of {path, size, sha256} and, ideally,
@@ -6004,7 +6015,11 @@ def submit_training_review(training_id: str, version_id: str, confirm_charge: bo
     security review, $25 of AI credits, charged when the review finishes (even if
     it fails). Without confirm_charge=True this only shows the price and checks
     and changes nothing - tell the user the cost and confirm they played this
-    exact version on a real phone before confirming.
+    exact version on a real phone before confirming. Exception: a PQS Training
+    Builder's review on a build-service request is included in the build price,
+    so it is submitted at once, at no charge, with or without confirm_charge.
+    Refused when AI is off for the workspace, its monthly review cap would be
+    passed, or its AI credits are too low.
 
     The review runs on exactly the files that were played. If it passes, the
     version becomes a draft the owner and admins can see; an admin publishes it
@@ -6072,12 +6087,14 @@ def invite_users(project_id: str, people: list[Any], role: str = "viewer", user_
     """ADMIN ONLY (Project Admin of that project, or CSA). Invite people by email
     into a project, through QC Database's normal invite flow and seat rules.
     people: emails, or {email, first_name, last_name}; at most 200. role: viewer
-    (default), inspector, manager (admin: CSAs only). Each person comes back as
+    (default), inspector, manager (admin: CSAs only). user_type_id (optional):
+    the user type given to new accounts. Each person comes back as
     invited (new account; it takes a seat and they get a set-password email),
     added_to_project (existing account), already_member, or error.
 
     Without confirm=True this only PREVIEWS the outcomes and changes nothing:
-    show the user the list and confirm before calling again with confirm=True."""
+    show the user the list and confirm before calling again with confirm=True.
+    Confirmed calls are limited to 30 an hour."""
     body = {"project_id": project_id, "people": _people_list(people), "role": role or "viewer",
             "user_type_id": user_type_id or None, "confirm": bool(confirm)}
     result = client().post("/api/trainings/invites/", json={k: v for k, v in body.items() if v is not None})
@@ -6098,12 +6115,15 @@ def assign_training(training_id: str, assignees: list[Any], project_id: str = ""
     {type: 'project_role', role: admin|manager|inspector|viewer},
     {type: 'project'} (everyone in project_id), {type: 'tenant'} (everyone; CSAs),
     {type: 'crew', crew_id} (everyone on a crew; see list_crews).
-    Project Admins must pass a project_id they administer. due_at: ISO date.
-    valid_for_days: how long a completion counts; recurring=True makes it due
-    again when it expires (needs valid_for_days).
+    Project Admins must pass a project_id they administer. due_at: ISO date or
+    date-time. valid_for_days (1-3650; 0 = none): how long a completion counts;
+    recurring=True makes it due again when it expires (needs valid_for_days).
+    invite_role: the project role given to emails that are invited first
+    (viewer by default, inspector or manager; admin: CSAs only).
 
     Without confirm=True this only PREVIEWS who it reaches and who would be
-    invited, and changes nothing: confirm with the user first."""
+    invited, and changes nothing: confirm with the user first. Confirmed calls
+    are limited to 30 an hour."""
     body: dict[str, Any] = {"assignees": _people_list(assignees), "confirm": bool(confirm),
                             "recurring": bool(recurring), "invite_role": invite_role or "viewer"}
     if project_id:
@@ -6126,7 +6146,9 @@ def list_assignments(training_id: str = "", user_id: str = "", project_id: str =
     assigned and permission-linked trainings, with status (completed, due,
     overdue, expired), due and expiry dates, and gate (ok, grace, blocked) where
     the training is required for a permission. Project Admins must pass a
-    project_id they administer; CSAs may omit it for the whole workspace."""
+    project_id they administer; CSAs may omit it for the whole workspace.
+    training_id and user_id (optional) narrow the rows to one training or one
+    person. This is status per person; it does not list the assignment records."""
     params = {k: v for k, v in {"training_id": training_id, "user_id": user_id,
                                  "project_id": project_id}.items() if v}
     return _pretty(client().get("/api/trainings/assignments/", **params))
@@ -6173,8 +6195,9 @@ def get_training_leaderboard(training_id: str, group_by: str = "user", project_i
     user (default), user_type, project_role (needs project_id for a
     workspace-wide training) or project; those rank groups by the average of
     their players' best scores. project_id narrows it to one project's
-    members; period: all (default), 30d, 90d, 365d. Quiz results never
-    appear on a leaderboard."""
+    members; period: all (default), 30d, 90d, 365d. limit: rows to return
+    (0 = the API default of 50; at most 200). Quiz results never appear on a
+    leaderboard."""
     params: dict[str, Any] = {"group_by": group_by or "user", "period": period or "all"}
     if project_id:
         params["project_id"] = project_id
@@ -6193,7 +6216,8 @@ def get_engagement_report(training_id: str = "", project_id: str = "", group_by:
     Without training_id: every training in scope with totals (a CSA's whole
     workspace or one project; Project Admins must pass a project_id they
     administer). With training_id: that training month by month, or by
-    group_by (user, user_type, project_role, project).
+    group_by (user, user_type, project_role, project); group_by is ignored
+    without training_id.
     Metrics: learners, plays, completions, replays, voluntary_plays (played
     without being assigned), engagement_plays (replays + voluntary first
     plays), time_trained_sec, multiplayer, average_score_improvement,
@@ -6233,7 +6257,8 @@ def start_crew_session(training_id: str, project_id: str = "", notify: bool = Fa
     Hosts: CSAs, Project Admins, Training Authors, and members unless a CSA
     turned that off. project_id: for a workspace training, the project the
     session is for (one you belong to). notify=True also sends that project's
-    members an in-app invite with the code and link.
+    members an in-app invite with the code and link (nothing is sent for a
+    workspace training started without project_id).
 
     Without confirm=True this only PREVIEWS what would happen and changes
     nothing: confirm with the user first (notify reaches a whole project)."""
@@ -6255,7 +6280,9 @@ def list_crew_sessions(status: str = "open", training_id: str = "", limit: int =
     """Crew sessions you host, plus every session in the projects (Project
     Admins) or workspace (CSAs) you administer, newest first: join code,
     status (open / ended / expired), training, host, expiry and join_url.
-    status='all' includes ended and expired sessions."""
+    status: 'open' (default) or 'all', which includes ended and expired
+    sessions. training_id (optional): only that training's sessions. limit:
+    rows to return (0 = the API default of 50; at most 200)."""
     params: dict[str, Any] = {"status": status or "open"}
     if training_id:
         params["training_id"] = training_id
@@ -6331,7 +6358,8 @@ def list_build_requests(status: str = "open") -> str:
     with quote_build_request. For a customer's CSAs and Project Admins: their
     requests and quotes. Requesting a quote, accepting the bid, accepting the
     training and change orders happen on the training page.
-    status='all' includes finished and cancelled requests."""
+    status: 'open' (default: not yet delivered or cancelled) or 'all'. The
+    newest 100 are returned."""
     payload = client().get("/api/trainings/builds/", status=status or "open")
     items = payload.get("results", payload) if isinstance(payload, dict) else payload
     return _render_list("Build requests:", items if isinstance(items, list) else [], "No build requests found.")
@@ -6375,7 +6403,9 @@ def list_crews(project_id: str = "") -> str:
     """ADMIN ONLY. Crews you manage (CSAs: every crew; Project Admins: their
     projects' crews): named groups of people, each with its members. Assign a
     training to one with assign_training and {type: 'crew', crew_id}. Crews
-    are created and edited in the web app (Training Library > Crews)."""
+    are created and edited in the web app (Training Library > Crews).
+    project_id (optional): only that project's crews (for a CSA, the
+    workspace crews too)."""
     payload = client().get("/api/trainings/crews/", **({"project_id": project_id} if project_id else {}))
     items = payload.get("results", payload) if isinstance(payload, dict) else payload
     return _render_list("Crews:", items if isinstance(items, list) else [], "No crews found.")
@@ -6517,7 +6547,9 @@ def get_grid_view_catalog(kind: str = "", parent_type_id: str = "", scope_option
     """What a grid view can load in the current project.
 
     With no arguments: an overview of every dataset kind (map_items,
-    documents, drawings, shippers, ...) with its row count, and the types of
+    documents, drawings, drawing_versions, shippers, pcf_files,
+    pcf_file_revisions, ...; the list returned is the authority, and kinds
+    are added over time) with its row count, and the types of
     each typed kind (a map item type, a document folder, a form, a list) with
     their ids and row counts.
     kind='map_items' (any kind key): that kind in full, every column with its
@@ -6525,8 +6557,8 @@ def get_grid_view_catalog(kind: str = "", parent_type_id: str = "", scope_option
     columns and child tables only.
     scope_options=True: the jobs, packages, line specs and drawings a source
     can be narrowed to (ids and names; long on a large project).
-    A kind you may not load (training records, unless you are a Project Admin
-    or CSA) is not listed.
+    A kind you may not load (trainings and training_status, unless you are a
+    Project Admin or CSA) is not listed.
 
     The API call takes only the project and always returns the whole catalog;
     kind, parent_type_id and scope_options are applied here, to what came
@@ -6628,7 +6660,8 @@ def create_grid_view(name: str, definition: str, description: str = "") -> str:
     The view is private and belongs to the signed-in user; they share it or
     put it in a library in the web app. Every step, and the totals SQL, needs
     an 'explanation'. A name you already use in this project is refused: the
-    error names the existing view, which you should change instead.
+    error names the existing view, which you should change instead. name is
+    at most 120 characters; a description over 500 characters is cut there.
 
     Needs the gridviews:write scope."""
     payload = {"name": name, "description": description, "definition": _definition_arg(definition)}
@@ -6653,7 +6686,9 @@ def update_grid_view(view_id: str, revision: int, definition: str = "", name: st
     (and clears a description that is left out), so when you leave one out
     this tool first reads the stored view and sends its value back unchanged.
     Whether the view is shared, and its place in a library, are never changed
-    here.
+    here. Only the view's owner can change it (a view shared with the project
+    by someone else is refused). name is at most 120 characters; a description
+    over 500 characters is cut there.
 
     Needs the gridviews:write scope (and gridviews:read when something is
     left out)."""
@@ -6843,8 +6878,9 @@ def _forum_paging(page: int, page_size: int) -> dict[str, Any]:
 @_safe
 @_forum
 def list_forum_boards() -> str:
-    """List the community forum boards (id, slug, description, active post count).
-    The forum is shared by every QC Database user across all companies."""
+    """List the community forum boards (id, name, slug, description, active post
+    count). The forum is shared by every QC Database user across all companies.
+    Needs the forum:read scope, as every forum read tool does."""
     return _render_list("Forum boards:", client().get("/api/forum/boards/") or [], "No forum boards.")
 
 
@@ -6856,6 +6892,9 @@ def list_forum_posts(board: str = "", search: str = "", is_question: Optional[bo
     """List active community forum posts, pinned first then newest. Filter by
     board (id or slug, see 'list_forum_boards'), search (matches title or
     content), or is_question (True for questions only, False to exclude them).
+    One page at a time: page starts at 1, page_size is 1-100 (default 25); the
+    answer gives the total and says when there is a next page. Each row has
+    the whole post text but not its replies.
     Search here before posting a question that may already be answered."""
     params = _forum_paging(page, page_size)
     if is_question is not None:
@@ -6891,9 +6930,12 @@ def create_forum_post(board: str, title: str, content: str, is_question: bool = 
                       image_path: str = "") -> str:
     """Publish a new post on a community forum board (id or slug). The forum is
     PUBLIC to every QC Database user at every company, under the user's name, and
-    is marked as posted via MCP. Show the user the exact title and content and
-    get their go-ahead before calling this; never include project, client or
-    tenant details they have not cleared for sharing.
+    is marked as posted via MCP when it goes through the hosted server. Show the
+    user the exact title and content and get their go-ahead before calling this;
+    never include project, client or tenant details they have not cleared for
+    sharing. Posting emails QC Database staff, and an @username in the text
+    sends that user a notification. A post cannot be edited or deleted here.
+    Needs the forum:write scope; a user banned from the forum is refused.
 
     is_question=True lets an answer be accepted later. image_path optionally
     attaches one JPEG, PNG, GIF or WebP image (max 10 MB; on the hosted server,
@@ -6915,11 +6957,17 @@ def create_forum_post(board: str, title: str, content: str, is_question: bool = 
 def reply_to_forum_post(post_id: str, content: str, parent_reply_id: str = "", image_path: str = "") -> str:
     """Reply to a community forum post. The reply is PUBLIC to every QC Database
     user at every company, under the user's name, and is marked as posted via
-    MCP. Show the user the exact text and get their go-ahead before calling this.
+    MCP when it goes through the hosted server. Show the user the exact text and
+    get their go-ahead before calling this. The post's author, the author of the
+    reply being answered, and any @username in the text get a notification. A reply cannot
+    be edited or deleted here. Needs the forum:write scope; a user banned from
+    the forum is refused.
 
-    parent_reply_id answers a specific reply in the thread (see 'get_forum_post').
+    parent_reply_id answers a specific reply in the thread (an id from
+    'get_forum_post'; it must be a reply on this post).
     image_path optionally attaches one JPEG, PNG, GIF or WebP image (max 10 MB; on
-    the hosted server, a handle from 'begin_upload')."""
+    the hosted server, a handle from 'begin_upload'); it is safety-checked and a
+    rejected image fails the whole reply."""
     fields: dict[str, Any] = {"content": content}
     if parent_reply_id:
         fields["parent_reply"] = parent_reply_id
