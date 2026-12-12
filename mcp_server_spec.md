@@ -356,7 +356,13 @@ complete.
 - **Grid Explorer:** `/api/grid-views/…` (`gridviews:read` / `gridviews:write`) — the
   contract (`contract/`: the JSON Schema of a view definition, limits, how a view
   runs, the rules for API writes), a project's catalog, validate, list, read,
-  create and change views, and the library (list, plan, import). Views are created
+  create and change views, and the library (list, plan, import). `validate/` is
+  a POST that stores nothing and needs only `gridviews:read`. `contract/` and
+  `catalog/` take no query parameters; a server MAY cut the answer down itself
+  and MUST then say so in the tool description. PUT replaces a view whole
+  (`name`, `definition` and `revision` required; a `description` left out is
+  cleared), so a server that lets a field be left out MUST fill it in from the
+  stored view. Views are created
   and changed only: a view made through the API is private, every query step needs
   an explanation, a second view of the same name is refused (409 `name_taken`), and
   a change carries the `revision` (409 `conflict`). Deleting, sharing and library

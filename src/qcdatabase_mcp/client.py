@@ -258,6 +258,7 @@ class QCClient:
 
         detail = self._detail(resp)
         code = resp.status_code
+        missing_scope: str | None = None
         if code == 401:
             if self._access_token is None:
                 # stdio: another session may have stored a newer token since.
@@ -271,6 +272,7 @@ class QCClient:
             exc = APIError(self._training_required(resp))
         elif code == 403 and self._missing_scope(resp) is not None:
             scope = self._missing_scope(resp)
+            missing_scope = scope
             if scope:
                 exc = APIError(
                     f"Access denied (403): missing OAuth scope {scope}. Your sign-in "
@@ -310,6 +312,9 @@ class QCClient:
         # Expose the HTTP status so callers can react to specific codes (e.g. a
         # download falling back from the base64 route to the raw export on 413).
         exc.status_code = code  # type: ignore[attr-defined]
+        # For a 403 caused by a missing OAuth scope: the scope QC Database named
+        # ("" when it named none). None for every other error.
+        exc.missing_scope = missing_scope  # type: ignore[attr-defined]
         raise exc
 
     # Phrases the API uses when a 400 is about an id it can't resolve (DRF's

@@ -376,8 +376,19 @@ and the steps are the transformations.
 - **The Grid Explorer skill** (on the QC Database Skills page) does the local
   run with the page's own SQL builder: save `get_grid_view` as `view.json` and
   `get_grid_view_sources` as `sources.json`, then run its `run_view.py`.
-- Connections approved before Grid Explorer existed must re-approve to get
-  `gridviews:read`, `gridviews:write` and `griddata:read`.
+- **Scopes.** Reading (the contract, the catalog, listing and reading views,
+  the library and an import plan) and `validate_grid_view` need
+  `gridviews:read`; validating stores nothing, so it does not need the write
+  scope. `create_grid_view`, `update_grid_view` and `import_grid_view` need
+  `gridviews:write`. `get_grid_view_sources` and `get_grid_source` need
+  `griddata:read`. Each tool's description names its scope, and a refusal for
+  a missing scope names the scope that is missing. Connections approved before
+  Grid Explorer existed must be reconnected and re-approved to get them.
+- **What the tools do beyond the API.** The API returns the whole contract and
+  the whole catalog; `section`, `kind`, `parent_type_id` and `scope_options`
+  are applied by this server to the answer. The API's PUT replaces a view
+  whole (`name`, `definition` and `revision` are required); `update_grid_view`
+  reads the stored view and fills in whatever was left out.
 
 ---
 

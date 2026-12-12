@@ -414,3 +414,83 @@ def test_ids_are_guarded_like_every_other_path(calls):
         with pytest.raises(ToolError):
             server.get_grid_view_sources(bad)
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Agreement with the published API spec (issue #51)
+# ---------------------------------------------------------------------------
+GRID_TOOL_SCOPES = {
+    "get_grid_view_contract": "gridviews:read", "get_grid_view_catalog": "gridviews:read",
+    "list_grid_views": "gridviews:read", "get_grid_view": "gridviews:read",
+    "validate_grid_view": "gridviews:read", "list_grid_view_library": "gridviews:read",
+    "get_grid_view_import_plan": "gridviews:read",
+    "create_grid_view": "gridviews:write", "update_grid_view": "gridviews:write",
+    "import_grid_view": "gridviews:write",
+    "get_grid_view_sources": "griddata:read", "get_grid_source": "griddata:read",
+}
+
+
+def test_every_grid_tool_names_the_scope_it_needs():
+    tools = _tools()
+    assert set(GRID_TOOL_SCOPES) == set(GRID_TOOLS)
+    for name, scope in GRID_TOOL_SCOPES.items():
+        assert f"Needs the {scope} scope" in " ".join(tools[name].description.split()) or (
+            name == "validate_grid_view" and f"needs only the {scope} scope" in " ".join(tools[name].description.split())
+        ), name
+
+
+def test_validate_says_it_does_not_need_the_write_scope():
+    text = " ".join(_tools()["validate_grid_view"].description.split())
+    assert "needs only the gridviews:read scope, not gridviews:write" in text
+
+
+def test_descriptions_say_what_the_tool_does_that_the_api_does_not():
+    tools = {name: " ".join(tool.description.split()) for name, tool in _tools().items()}
+    # The API takes no such parameters: the tool cuts the answer down itself.
+    assert "takes no parameters and always returns the whole contract" in tools["get_grid_view_contract"]
+    assert "always returns the whole catalog" in tools["get_grid_view_catalog"]
+    assert "kind, parent_type_id and scope_options are applied here" in tools["get_grid_view_catalog"]
+    # The API's PUT requires name, definition and revision: the tool fills in.
+    assert "requires name, definition and revision" in tools["update_grid_view"]
+    assert "first reads the stored view" in tools["update_grid_view"]
+
+
+def test_the_catalog_and_contract_arguments_never_reach_the_api(calls):
+    calls.responses[("GET", "/api/grid-views/contract/")] = CONTRACT
+    calls.responses[("GET", "/api/grid-views/projects/p1/catalog/")] = CATALOG
+    server.get_grid_view_contract("schema")
+    server.get_grid_view_catalog(kind="map_items")
+    server.get_grid_view_catalog(scope_options=True)
+    assert all(not request.url.query for request in calls)
+
+
+def _scope_refusal(scope):
+    return httpx.Response(
+        403, headers={"WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{scope}"'},
+        json={"error": "insufficient_scope", "required_scope": scope,
+              "detail": f"The access token does not grant the scope required for this request ({scope}). "
+                        "Re-authorize the client and approve that scope."})
+
+
+def test_a_missing_scope_is_named(calls):
+    calls.responses[("GET", "/api/grid-data/projects/p1/views/v1/sources/")] = _scope_refusal("griddata:read")
+    with pytest.raises(ToolError) as exc:
+        server.get_grid_view_sources("v1")
+    text = str(exc.value)
+    assert "lacks the 'griddata:read' access" in text
+    assert "login" in text
+    # Only the missing scope is blamed; the others are listed as context.
+    assert "lacks the gridviews:read" not in text
+
+    calls.responses[("POST", "/api/grid-views/projects/p1/views/")] = _scope_refusal("gridviews:write")
+    with pytest.raises(ToolError, match="lacks the 'gridviews:write' access"):
+        server.create_grid_view("Welds", json.dumps(DEFINITION))
+
+
+def test_a_missing_scope_is_named_on_the_hosted_server_too(calls, monkeypatch):
+    monkeypatch.setattr(server.hosted, "hosted_enabled", lambda: True)
+    calls.responses[("POST", "/api/grid-views/projects/p1/validate/")] = _scope_refusal("gridviews:read")
+    with pytest.raises(ToolError) as exc:
+        server.validate_grid_view(json.dumps(DEFINITION))
+    assert "lacks the 'gridviews:read' access" in str(exc.value)
+    assert "Reconnect the QC Database connector" in str(exc.value)
