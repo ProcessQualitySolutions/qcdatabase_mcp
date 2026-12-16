@@ -288,6 +288,11 @@ Then ask Claude to **"connect to QC Database"** to sign in — see below.
 - **Semantic search (meaning-based, ranked):** `semantic_search` — natural-language
   search across the project's documents, drawings, large-format drawings, jobs,
   packages, list items, map items, form submissions, notes, and shippers
+- **Skill discovery:** `get_skill_registry` returns the latest public
+  [skill register](https://qcdatabase.ai/skills/index.json) without a project
+  or additional scope. Review each description and `repo_url` before choosing
+  a skill. Clone its `git_clone_url` or pull updates with Git; the tool does
+  not retrieve or run skill files.
 - **How QC Database works:** `search_user_manual` (ask "how do I…?" questions and
   read the product help articles), `list_user_manual` (browse the help contents)
 - **Trainings (playable trainings on redline.school):** `create_training`,

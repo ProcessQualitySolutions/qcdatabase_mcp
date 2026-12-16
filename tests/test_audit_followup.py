@@ -209,6 +209,7 @@ def test_restricted_tools_say_so_where_the_caller_must_act():
 # ===========================================================================
 NEW_TOOLS = {
     # name: (read_only, destructive, idempotent)
+    "get_skill_registry": (True, False, True),
     "list_notifications": (True, False, False),
     "get_notification": (True, False, False),
     "get_unread_notification_count": (True, False, False),
@@ -250,7 +251,7 @@ def test_new_tools_are_registered_with_annotations_and_descriptions():
         # Every parameter is named in the description.
         for param in tool.parameters.get("properties", {}):
             assert param in tool.description, (name, param)
-    assert len(tools) == 225
+    assert len(tools) == 226
     assert len({t.title for t in tools.values()}) == len(tools)  # titles stay unique
 
 

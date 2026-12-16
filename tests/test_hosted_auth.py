@@ -51,6 +51,48 @@ def rpc(client, method="tools/list", params=None, token="test-token"):
                              "params": params or {}})
 
 
+def test_hosted_tool_annotations_over_http(monkeypatch):
+    # Register the actual tools in hosted mode without replacing the stdio
+    # module used by the rest of the suite.
+    import importlib.util
+    from mcp.server.auth.provider import AccessToken
+
+    async def verify(self, token):
+        return AccessToken(token=token, client_id="test", scopes=[])
+
+    monkeypatch.setattr(hosted.QCDBTokenVerifier, "verify_token", verify)
+    monkeypatch.setenv("QCDB_MCP_HTTP", "1")
+    monkeypatch.setenv("QCDB_MCP_RESOURCE_URL", "https://mcp.example.test")
+    spec = importlib.util.spec_from_file_location("qcdatabase_mcp.http_test", server.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with TestClient(module.mcp.streamable_http_app(), base_url="https://mcp.example.test") as client:
+        tools = {t["name"]: t["annotations"] for t in rpc(client).json()["result"]["tools"]}
+        assert {"whoami", "get_document", "auth_status", "list_projects", "list_jobs",
+                "semantic_search", "get_skill_registry", "download_document"} <= tools.keys()
+        for name, ann in tools.items():
+            assert isinstance(ann["readOnlyHint"], bool), name
+            assert isinstance(ann["destructiveHint"], bool), name
+            if name.startswith(("list_", "get_", "search_", "inspect_", "download_", "export_")) or name in (
+                "whoami", "auth_status", "semantic_search", "turnover_report"
+            ):
+                assert ann["readOnlyHint"] and not ann["destructiveHint"], name
+            if name.startswith(("create_", "update_", "delete_", "upload_", "mark_", "set_")):
+                assert not ann["readOnlyHint"], name
+        assert not tools["set_project"]["destructiveHint"]
+        assert tools["delete_document"]["destructiveHint"]
+        for name in ("begin_upload", "put_upload"):
+            if name in tools:
+                assert not tools[name]["readOnlyHint"] and not tools[name]["destructiveHint"]
+
+        payload = '{"skills":[{"name":"new"}]}\n'
+        monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Response(
+            200, text=payload, request=httpx.Request("GET", url)))
+        result = rpc(client, "tools/call", {"name": "get_skill_registry", "arguments": {}}).json()["result"]
+        assert not result["isError"]
+        assert [block["text"] for block in result["content"]] == [payload]
+
+
 def test_valid_token_initialize_discover_read(auth_app):
     client, state, _ = auth_app
     r = rpc(client, "initialize", {"protocolVersion": "2025-03-26",
