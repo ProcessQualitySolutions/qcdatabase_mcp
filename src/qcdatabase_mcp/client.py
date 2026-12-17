@@ -25,6 +25,10 @@ class APIError(RuntimeError):
     """A request reached the server but came back with an error status."""
 
 
+class InvalidPageError(APIError):
+    """The requested page is outside the available range."""
+
+
 # Ids are f-string-interpolated into request paths throughout the tool layer, and
 # some of those ids echo other project members' content (an indirect prompt-
 # injection channel). A well-formed API path is a run of url-safe segments; this
@@ -295,6 +299,10 @@ class QCClient:
                 "action (this is not a missing OAuth scope, so reconnecting will "
                 f"not help - a project admin has to grant access). {detail}"
             )
+        elif code == 404 and detail.strip().removesuffix(".").casefold() == "invalid page":
+            exc = InvalidPageError("Invalid page (404).")
+        elif code == 404 and not detail:
+            exc = APIError("Not found (404). Check that the ID is a valid UUID and the record exists.")
         elif code == 404:
             exc = APIError(
                 "Not found (404). That id does not exist inside the organization "
@@ -456,7 +464,13 @@ class QCClient:
         try:
             body = resp.json()
         except ValueError:
-            return (resp.text or "").strip()[:300]
+            # Unmatched UUID routes and proxy errors can return entire web pages.
+            # Never pass their markup through to the caller, even if mislabelled.
+            media_type = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+            text = resp.text.lstrip("\ufeff \t\r\n")
+            if media_type in ("text/html", "application/xhtml+xml") or text.startswith("<"):
+                return ""
+            return text.rstrip()[:300]
         if isinstance(body, dict):
             for key in ("detail", "error_description", "error", "message"):
                 if key in body:
