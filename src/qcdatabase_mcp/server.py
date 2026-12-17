@@ -40,7 +40,7 @@ from mcp.types import BlobResourceContents, EmbeddedResource, TextContent, ToolA
 from . import BASE_URL
 from . import zipmap as zm
 from .auth import AuthError, login as run_login
-from .client import APIError, QCClient, clean_totp_code
+from .client import APIError, InvalidPageError, QCClient, clean_totp_code
 from .config import SessionChangedError, config_dir
 from . import hosted
 
@@ -321,7 +321,12 @@ def _list_page(path: str, page: int, **params: Any) -> tuple[list[Any], int | No
     if page == 0:
         items = client().get_all(path, **params)
         return items, len(items), False
-    payload = client().get(path, page=page, **params)
+    try:
+        payload = client().get(path, page=page, **params)
+    except InvalidPageError:
+        if page <= 1:
+            raise
+        return [], None, False
     if isinstance(payload, dict) and isinstance(payload.get("results"), list):
         return payload["results"], payload.get("count"), bool(payload.get("next"))
     # An endpoint that does not page: cut the page out of what it sent.
